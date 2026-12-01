@@ -1,5 +1,6 @@
 import argparse
 import json
+import sys
 import time
 from collections import deque
 from pathlib import Path
@@ -233,6 +234,17 @@ def calibrate_pinch(camera: cv2.VideoCapture, tracker: HandTracker, path: Path) 
         json.dump(values, calibration_file)
 
 
+def clamp_overlay_point(
+    point: Tuple[float, float],
+    width: int,
+    height: int,
+) -> Tuple[int, int]:
+    return (
+        max(0, min(width - 1, int(round(point[0])))),
+        max(0, min(height - 1, int(round(point[1])))),
+    )
+
+
 def draw_debug_overlay(
     frame: np.ndarray,
     raw_position: Optional[Tuple[float, float]],
@@ -252,9 +264,13 @@ def draw_debug_overlay(
     height, width = frame.shape[:2]
 
     def preview_point(position: Tuple[float, float]) -> Tuple[int, int]:
-        return (
-            int(position[0] / screen_width * width),
-            int(position[1] / screen_height * height),
+        return clamp_overlay_point(
+            (
+                round(position[0] / screen_width * width),
+                round(position[1] / screen_height * height),
+            ),
+            width,
+            height,
         )
 
     if raw_position is not None:
@@ -284,12 +300,22 @@ def draw_debug_overlay(
             (press_threshold, (0, 0, 255)),
             (release_threshold, (0, 255, 255)),
         ):
-            x = bar_x + int(min(threshold / scale, 1.0) * bar_width)
-            cv2.line(frame, (x, bar_y), (x, bar_y + bar_height), color, 2)
-        marker_x = bar_x + int(min(pinch_ratio / scale, 1.0) * bar_width)
+            x = int(round(bar_x + min(threshold / scale, 1.0) * bar_width))
+            cv2.line(
+                frame,
+                clamp_overlay_point((x, bar_y), width, height),
+                clamp_overlay_point((x, bar_y + bar_height), width, height),
+                color,
+                2,
+            )
+        marker_x = int(round(bar_x + min(pinch_ratio / scale, 1.0) * bar_width))
         cv2.circle(
             frame,
-            (marker_x, bar_y + bar_height // 2),
+            clamp_overlay_point(
+                (marker_x, bar_y + bar_height // 2),
+                width,
+                height,
+            ),
             5,
             (255, 255, 255),
             -1,
@@ -327,17 +353,24 @@ def draw_debug_overlay(
         points = []
         values = list(pinch_history)
         for index, (_, ratio) in enumerate(values):
-            x = graph_x + int(index * graph_width / max(len(values) - 1, 1))
-            y = graph_y + graph_height - int(min(ratio / scale, 1.0) * graph_height)
-            points.append((x, y))
+            x = round(graph_x + index * graph_width / max(len(values) - 1, 1))
+            y = round(graph_y + graph_height - min(ratio / scale, 1.0) * graph_height)
+            points.append(clamp_overlay_point((x, y), width, height))
         if len(points) > 1:
-            cv2.polylines(frame, [points], False, (255, 255, 255), 2)
+            polyline = np.array(points, dtype=np.int32).reshape(-1, 1, 2)
+            cv2.polylines(frame, [polyline], False, (255, 255, 255), 2)
         for threshold, color in (
             (press_threshold, (0, 0, 255)),
             (release_threshold, (0, 255, 255)),
         ):
-            y = graph_y + graph_height - int(min(threshold / scale, 1.0) * graph_height)
-            cv2.line(frame, (graph_x, y), (graph_x + graph_width, y), color, 1)
+            y = round(graph_y + graph_height - min(threshold / scale, 1.0) * graph_height)
+            cv2.line(
+                frame,
+                clamp_overlay_point((graph_x, y), width, height),
+                clamp_overlay_point((graph_x + graph_width, y), width, height),
+                color,
+                1,
+            )
         if pinch_events:
             for event_index, (timestamp, label, duration) in enumerate(pinch_events):
                 cv2.putText(
@@ -537,6 +570,7 @@ def main() -> None:
     )
     output.start()
     debug_overlay = False
+    overlay_failed = False
     previous_time = time.perf_counter()
     fps = 0.0
     scroll_event = None
@@ -804,29 +838,37 @@ def main() -> None:
                 actual_position = (
                     output.actual_position if args.live else cursor_position
                 )
-                draw_debug_overlay(
-                    frame,
-                    raw_position if hands else None,
-                    actual_position,
-                    screen_width,
-                    screen_height,
-                    pinch_ratio if hands else None,
-                    GESTURE_THRESHOLDS.pinch_press_threshold,
-                    GESTURE_THRESHOLDS.pinch_release_threshold,
-                    fps,
-                    (time.perf_counter() - frame_started) * 1000.0,
-                    GESTURE_THRESHOLDS.output_rate_hz if args.live else 0.0,
-                    scroll_event,
-                    pinch_history,
-                    pinch_events,
-                )
+                try:
+                    draw_debug_overlay(
+                        frame,
+                        raw_position if hands else None,
+                        actual_position,
+                        screen_width,
+                        screen_height,
+                        pinch_ratio if hands else None,
+                        GESTURE_THRESHOLDS.pinch_press_threshold,
+                        GESTURE_THRESHOLDS.pinch_release_threshold,
+                        fps,
+                        (time.perf_counter() - frame_started) * 1000.0,
+                        GESTURE_THRESHOLDS.output_rate_hz if args.live else 0.0,
+                        scroll_event,
+                        pinch_history,
+                        pinch_events,
+                    )
+                except Exception as exc:
+                    print(
+                        f"Debug overlay disabled after drawing error: {exc}",
+                        file=sys.stderr,
+                    )
+                    debug_overlay = False
+                    overlay_failed = True
 
             event_log.draw(frame)
             cv2.imshow("saigai", frame)
             key = cv2.waitKey(1) & 0xFF
             if key == ord("q"):
                 break
-            if key == ord("d"):
+            if key == ord("d") and not overlay_failed:
                 debug_overlay = not debug_overlay
     except KeyboardInterrupt:
         pass

@@ -1,5 +1,8 @@
 import unittest
 
+import numpy as np
+
+from main import draw_debug_overlay
 from gestures import (
     HandInteractionStateMachine,
     ModeStateMachine,
@@ -22,6 +25,30 @@ from gestures import (
 
 
 class GestureTests(unittest.TestCase):
+    def test_debug_overlay_handles_float_empty_and_single_point_history(self) -> None:
+        histories = (
+            [(0.0, 0.1234), (0.1, 0.4567), (0.2, 0.2345)],
+            [],
+            [(0.0, 0.3456)],
+        )
+        for history in histories:
+            with self.subTest(history=history):
+                frame = np.zeros((480, 640, 3), dtype=np.uint8)
+                draw_debug_overlay(
+                    frame,
+                    raw_position=(300.6, 200.4),
+                    smoothed_position=(320.2, 210.8),
+                    screen_width=640.0,
+                    screen_height=480.0,
+                    pinch_ratio=0.2345,
+                    press_threshold=0.35,
+                    release_threshold=0.55,
+                    fps=30.0,
+                    latency_ms=12.4,
+                    output_rate_hz=120.0,
+                    pinch_history=history,
+                )
+
     def test_active_region_mapping_and_mirror(self) -> None:
         x, y = map_index_finger_to_screen(
             (0.2, 0.2, 0.0),
