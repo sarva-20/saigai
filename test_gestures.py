@@ -1,9 +1,15 @@
 import unittest
 
+import numpy as np
+
+from main import draw_debug_overlay
 from gestures import (
     HandInteractionStateMachine,
+    ModeStateMachine,
+    PoseDebouncer,
     OneEuroFilter,
     PointerHistory,
+    RatioMedianFilter,
     PinchStateMachine,
     ScrollStateMachine,
     StillnessLock,
@@ -13,10 +19,36 @@ from gestures import (
     normalized_pinch_distance,
     normalized_thumb_middle_distance,
     relative_pointer_delta,
+    calibrated_pinch_thresholds,
+    classify_hand_pose,
 )
 
 
 class GestureTests(unittest.TestCase):
+    def test_debug_overlay_handles_float_empty_and_single_point_history(self) -> None:
+        histories = (
+            [(0.0, 0.1234), (0.1, 0.4567), (0.2, 0.2345)],
+            [],
+            [(0.0, 0.3456)],
+        )
+        for history in histories:
+            with self.subTest(history=history):
+                frame = np.zeros((480, 640, 3), dtype=np.uint8)
+                draw_debug_overlay(
+                    frame,
+                    raw_position=(300.6, 200.4),
+                    smoothed_position=(320.2, 210.8),
+                    screen_width=640.0,
+                    screen_height=480.0,
+                    pinch_ratio=0.2345,
+                    press_threshold=0.35,
+                    release_threshold=0.55,
+                    fps=30.0,
+                    latency_ms=12.4,
+                    output_rate_hz=120.0,
+                    pinch_history=history,
+                )
+
     def test_active_region_mapping_and_mirror(self) -> None:
         x, y = map_index_finger_to_screen(
             (0.2, 0.2, 0.0),
@@ -224,9 +256,9 @@ class GestureTests(unittest.TestCase):
         pressed = state.update(0.40, 0.70, 0.0)
         self.assertEqual(pressed.state, "PINCHING")
         dragging = state.update(0.40, 0.70, 0.26)
-        self.assertEqual(dragging.state, "DRAGGING")
-        drag_end = state.update(0.61, 0.70, 0.30)
-        self.assertTrue(drag_end.drag_ended)
+        self.assertEqual(dragging.state, "PINCHING")
+        click_end = state.update(0.61, 0.70, 0.299)
+        self.assertTrue(click_end.left_clicked)
 
         right = HandInteractionStateMachine(
             0.45, 0.60, 0.48, 0.63, drag_hold_ms=250
@@ -255,6 +287,129 @@ class GestureTests(unittest.TestCase):
         second = state.update(landmarks, 2.0)
         combined = first.sent_amount + second.sent_amount
         self.assertGreaterEqual(combined, 0)
+
+    def test_calibration_threshold_math(self) -> None:
+        press, release = calibrated_pinch_thresholds(1.0, 0.2)
+        self.assertAlmostEqual(press, 0.48)
+        self.assertAlmostEqual(release, 0.64)
+
+    def test_median_filter_uses_last_three_ratios(self) -> None:
+        median_filter = RatioMedianFilter(3)
+        self.assertEqual(median_filter.update(0.8), 0.8)
+        self.assertEqual(median_filter.update(0.2), 0.5)
+        self.assertEqual(median_filter.update(0.4), 0.4)
+        self.assertEqual(median_filter.update(0.1), 0.2)
+
+    def test_minimum_pinch_duration_guard(self) -> None:
+        state = HandInteractionStateMachine(
+            0.45, 0.60, 0.48, 0.63,
+            drag_hold_ms=400,
+            click_max_duration=0.350,
+            min_pinch_ms=40,
+        )
+        self.assertTrue(state.update(0.40, 0.70, 1.0).left_pressed)
+        ignored = state.update(0.61, 0.70, 1.039)
+        self.assertEqual(ignored.state, "READY")
+        self.assertFalse(ignored.left_clicked)
+
+    def test_click_and_drag_boundaries(self) -> None:
+        click_state = HandInteractionStateMachine(
+            0.45, 0.60, 0.48, 0.63,
+            drag_hold_ms=400,
+            click_max_duration=0.350,
+            min_pinch_ms=40,
+        )
+        click_state.update(0.40, 0.70, 0.0)
+        under = click_state.update(0.61, 0.70, 0.349)
+        self.assertTrue(under.left_clicked)
+
+        at_drag = HandInteractionStateMachine(
+            0.45, 0.60, 0.48, 0.63,
+            drag_hold_ms=400,
+            click_max_duration=0.350,
+            min_pinch_ms=40,
+        )
+        at_drag.update(0.40, 0.70, 0.0)
+        at_boundary = at_drag.update(0.40, 0.70, 0.400)
+        self.assertEqual(at_boundary.state, "PINCHING")
+
+    @staticmethod
+    def pose_hand(count: int) -> list[list[float]]:
+        landmarks = [[0.0, 0.0, 0.0] for _ in range(21)]
+        wrists = (8, 12, 16, 20)
+        pips = (6, 10, 14, 18)
+        for finger, (tip, pip) in enumerate(zip(wrists, pips)):
+            landmarks[pip] = [0.2, 0.0, 0.0]
+            landmarks[tip] = [0.1, 0.0, 0.0]
+        for finger, (tip, pip) in enumerate(zip(wrists, pips)):
+            if finger < count:
+                landmarks[pip] = [0.1, 0.0, 0.0]
+                landmarks[tip] = [0.3, 0.0, 0.0]
+        landmarks[0] = [0.0, 0.0, 0.0]
+        return landmarks
+
+    def test_pose_classification_all_modes_and_tilt(self) -> None:
+        self.assertEqual(classify_hand_pose(self.pose_hand(1)), "POINT")
+        self.assertEqual(classify_hand_pose(self.pose_hand(2)), "SCROLL")
+        self.assertEqual(classify_hand_pose(self.pose_hand(3)), "THREE")
+        self.assertEqual(classify_hand_pose(self.pose_hand(4)), "FOUR")
+        open_hand = self.pose_hand(4)
+        open_hand[20] = [0.3, 0.0, 0.0]
+        open_hand[18] = [0.1, 0.0, 0.0]
+        open_hand[4] = [0.3, 0.0, 0.0]
+        open_hand[3] = [0.1, 0.0, 0.0]
+        self.assertEqual(classify_hand_pose(open_hand), "OPEN")
+        fist = self.pose_hand(0)
+        for tip in (8, 12, 16, 20):
+            fist[tip] = [0.05, 0.0, 0.0]
+        self.assertEqual(classify_hand_pose(fist), "FIST")
+
+    def test_pose_debounce_and_exit_hysteresis(self) -> None:
+        debounce = PoseDebouncer(stable_frames=5, exit_frames=3)
+        active = None
+        for _ in range(4):
+            active = debounce.update("POINT")
+        self.assertIsNone(active)
+        active = debounce.update("POINT")
+        self.assertEqual(active, "POINT")
+        self.assertEqual(debounce.update("SCROLL"), "POINT")
+        self.assertEqual(debounce.update("SCROLL"), "POINT")
+        self.assertIsNone(debounce.update("SCROLL"))
+
+    def test_three_finger_drag_lifecycle_and_hand_loss(self) -> None:
+        state = ModeStateMachine(clutch_hold_ms=700)
+        entered = state.update_pose("THREE", 1.0)
+        self.assertTrue(entered.drag_started)
+        self.assertEqual(entered.mode, "THREE")
+        ended = state.update_pose("POINT", 2.0)
+        self.assertTrue(ended.drag_ended)
+        state.update_pose("THREE", 3.0)
+        lost = state.hand_lost()
+        self.assertTrue(lost.drag_ended)
+        self.assertEqual(lost.pose, "NO HAND")
+
+    def test_mode_exclusivity_and_double_click(self) -> None:
+        state = ModeStateMachine(double_click_ms=400)
+        state.update_pose("POINT", 0.0)
+        self.assertEqual(state.mode, "POINT")
+        self.assertEqual(state.left_click(1.0), 1)
+        self.assertEqual(state.left_click(1.3), 2)
+        state.update_pose("SCROLL", 2.0)
+        self.assertEqual(state.mode, "SCROLL")
+
+    def test_clutch_toggle_timing(self) -> None:
+        state = ModeStateMachine(clutch_hold_ms=700)
+        state.update_pose("FIST", 0.0)
+        state.update_pose("FIST", 0.699)
+        self.assertFalse(state.paused)
+        toggled = state.update_pose("FIST", 0.700)
+        self.assertTrue(toggled.clutch_toggled)
+        self.assertTrue(state.paused)
+        state.update_pose("POINT", 1.0)
+        resumed = state.update_pose("FIST", 1.1)
+        resumed = state.update_pose("FIST", 1.800)
+        self.assertTrue(resumed.clutch_toggled)
+        self.assertFalse(state.paused)
 
 
 if __name__ == "__main__":

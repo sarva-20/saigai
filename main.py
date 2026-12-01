@@ -1,8 +1,10 @@
 import argparse
 import json
+import sys
 import time
 from collections import deque
 from pathlib import Path
+from statistics import median
 from typing import Optional, Tuple
 
 import cv2
@@ -13,7 +15,13 @@ from config import GESTURE_THRESHOLDS
 from gestures import (
     OneEuroFilter,
     HandInteractionStateMachine,
+    InteractionEvent,
+    ModeStateMachine,
+    PoseDebouncer,
+    classify_hand_pose,
     PointerHistory,
+    RatioMedianFilter,
+    calibrated_pinch_thresholds,
     ScrollStateMachine,
     StillnessLock,
     finger_extension_states,
@@ -72,6 +80,23 @@ def load_calibration(path: Path) -> Optional[Tuple[float, float, float, float]]:
     with path.open() as calibration_file:
         values = json.load(calibration_file)
     return tuple(values[key] for key in ("left", "top", "right", "bottom"))
+
+
+def load_pinch_calibration(path: Path) -> dict[str, float]:
+    if not path.exists():
+        return {}
+    with path.open() as calibration_file:
+        values = json.load(calibration_file)
+    return {
+        key: float(value)
+        for key, value in values.items()
+        if key in (
+            "left_press",
+            "left_release",
+            "right_press",
+            "right_release",
+        )
+    }
 
 
 def calibrate(
@@ -150,6 +175,76 @@ def calibrate(
         json.dump({"left": left, "top": top, "right": right, "bottom": bottom}, calibration_file)
 
 
+def calibrate_pinch(camera: cv2.VideoCapture, tracker: HandTracker, path: Path) -> None:
+    poses = (
+        "Hold hand open (relaxed)",
+        "Pinch and hold",
+        "Hold hand open (relaxed)",
+        "Pinch and hold",
+    )
+    left_samples: dict[str, list[float]] = {"open": [], "pinched": []}
+    right_samples: dict[str, list[float]] = {"open": [], "pinched": []}
+
+    for index, prompt in enumerate(poses):
+        pose = "pinched" if "Pinch" in prompt else "open"
+        start = time.perf_counter()
+        while time.perf_counter() - start < 2.0:
+            success, frame = read_latest_frame(camera)
+            if not success or frame is None:
+                continue
+            frame = cv2.flip(frame, 1)
+            hands = tracker.process(frame, int(time.perf_counter() * 1000))
+            draw_landmarks(frame, hands)
+            if hands:
+                left_samples[pose].append(normalized_pinch_distance(hands[0]))
+                right_samples[pose].append(normalized_thumb_middle_distance(hands[0]))
+            cv2.putText(
+                frame,
+                prompt,
+                (30, 50),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                1,
+                (0, 255, 255),
+                2,
+            )
+            cv2.imshow("saigai pinch calibration", frame)
+            if cv2.waitKey(1) & 0xFF == ord("q"):
+                raise KeyboardInterrupt
+
+    left_open = median(left_samples["open"])
+    left_pinched = median(left_samples["pinched"])
+    right_open = median(right_samples["open"])
+    right_pinched = median(right_samples["pinched"])
+    left_press, left_release = calibrated_pinch_thresholds(left_open, left_pinched)
+    right_press, right_release = calibrated_pinch_thresholds(right_open, right_pinched)
+
+    values = {}
+    if path.exists():
+        with path.open() as calibration_file:
+            values = json.load(calibration_file)
+    values.update(
+        {
+            "left_press": left_press,
+            "left_release": left_release,
+            "right_press": right_press,
+            "right_release": right_release,
+        }
+    )
+    with path.open("w") as calibration_file:
+        json.dump(values, calibration_file)
+
+
+def clamp_overlay_point(
+    point: Tuple[float, float],
+    width: int,
+    height: int,
+) -> Tuple[int, int]:
+    return (
+        max(0, min(width - 1, int(round(point[0])))),
+        max(0, min(height - 1, int(round(point[1])))),
+    )
+
+
 def draw_debug_overlay(
     frame: np.ndarray,
     raw_position: Optional[Tuple[float, float]],
@@ -163,13 +258,19 @@ def draw_debug_overlay(
     latency_ms: float,
     output_rate_hz: float,
     scroll_event=None,
+    pinch_history=None,
+    pinch_events=None,
 ) -> None:
     height, width = frame.shape[:2]
 
     def preview_point(position: Tuple[float, float]) -> Tuple[int, int]:
-        return (
-            int(position[0] / screen_width * width),
-            int(position[1] / screen_height * height),
+        return clamp_overlay_point(
+            (
+                round(position[0] / screen_width * width),
+                round(position[1] / screen_height * height),
+            ),
+            width,
+            height,
         )
 
     if raw_position is not None:
@@ -199,12 +300,22 @@ def draw_debug_overlay(
             (press_threshold, (0, 0, 255)),
             (release_threshold, (0, 255, 255)),
         ):
-            x = bar_x + int(min(threshold / scale, 1.0) * bar_width)
-            cv2.line(frame, (x, bar_y), (x, bar_y + bar_height), color, 2)
-        marker_x = bar_x + int(min(pinch_ratio / scale, 1.0) * bar_width)
+            x = int(round(bar_x + min(threshold / scale, 1.0) * bar_width))
+            cv2.line(
+                frame,
+                clamp_overlay_point((x, bar_y), width, height),
+                clamp_overlay_point((x, bar_y + bar_height), width, height),
+                color,
+                2,
+            )
+        marker_x = int(round(bar_x + min(pinch_ratio / scale, 1.0) * bar_width))
         cv2.circle(
             frame,
-            (marker_x, bar_y + bar_height // 2),
+            clamp_overlay_point(
+                (marker_x, bar_y + bar_height // 2),
+                width,
+                height,
+            ),
             5,
             (255, 255, 255),
             -1,
@@ -228,6 +339,52 @@ def draw_debug_overlay(
         (255, 255, 255),
         1,
     )
+
+    if pinch_history:
+        graph_x, graph_y, graph_width, graph_height = 260, 95, 300, 90
+        cv2.rectangle(
+            frame,
+            (graph_x, graph_y),
+            (graph_x + graph_width, graph_y + graph_height),
+            (180, 180, 180),
+            1,
+        )
+        scale = max(release_threshold * 1.5, 1.0)
+        points = []
+        values = list(pinch_history)
+        for index, (_, ratio) in enumerate(values):
+            x = round(graph_x + index * graph_width / max(len(values) - 1, 1))
+            y = round(graph_y + graph_height - min(ratio / scale, 1.0) * graph_height)
+            points.append(clamp_overlay_point((x, y), width, height))
+        if len(points) > 1:
+            polyline = np.array(points, dtype=np.int32).reshape(-1, 1, 2)
+            cv2.polylines(frame, [polyline], False, (255, 255, 255), 2)
+        for threshold, color in (
+            (press_threshold, (0, 0, 255)),
+            (release_threshold, (0, 255, 255)),
+        ):
+            y = round(graph_y + graph_height - min(threshold / scale, 1.0) * graph_height)
+            cv2.line(
+                frame,
+                clamp_overlay_point((graph_x, y), width, height),
+                clamp_overlay_point((graph_x + graph_width, y), width, height),
+                color,
+                1,
+            )
+        if pinch_events:
+            for event_index, (timestamp, label, duration) in enumerate(pinch_events):
+                cv2.putText(
+                    frame,
+                    f"{label} {duration:.0f} ms",
+                    (
+                        graph_x,
+                        graph_y + graph_height + 14 + event_index * 14,
+                    ),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.45,
+                    (255, 255, 255),
+                    1,
+                )
 
     if scroll_event is not None:
         fingers = scroll_event.finger_states or {}
@@ -297,6 +454,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="post alternating down/up scroll events for 5 seconds without a camera",
     )
+    parser.add_argument(
+        "--calibrate-pinch",
+        action="store_true",
+        help="calibrate left and right pinch thresholds",
+    )
     return parser.parse_args()
 
 
@@ -330,7 +492,16 @@ def main() -> None:
             tracker.close()
             cv2.destroyAllWindows()
         return
+    if args.calibrate_pinch:
+        try:
+            calibrate_pinch(camera, tracker, calibration_path)
+        finally:
+            camera.release()
+            tracker.close()
+            cv2.destroyAllWindows()
+        return
     active_region = load_calibration(calibration_path)
+    pinch_calibration = load_pinch_calibration(calibration_path)
     x_filter = OneEuroFilter(
         min_cutoff=GESTURE_THRESHOLDS.one_euro_min_cutoff,
         beta=GESTURE_THRESHOLDS.one_euro_beta,
@@ -347,14 +518,33 @@ def main() -> None:
         min_cutoff=GESTURE_THRESHOLDS.pinch_min_cutoff,
         beta=GESTURE_THRESHOLDS.pinch_beta,
     )
+    left_ratio_median = RatioMedianFilter(3)
+    right_ratio_median = RatioMedianFilter(3)
     interaction = HandInteractionStateMachine(
-        left_press=GESTURE_THRESHOLDS.pinch_press_threshold,
-        left_release=GESTURE_THRESHOLDS.pinch_release_threshold,
-        right_press=GESTURE_THRESHOLDS.right_press_threshold,
-        right_release=GESTURE_THRESHOLDS.right_release_threshold,
+        left_press=pinch_calibration.get(
+            "left_press", GESTURE_THRESHOLDS.pinch_press_threshold
+        ),
+        left_release=pinch_calibration.get(
+            "left_release", GESTURE_THRESHOLDS.pinch_release_threshold
+        ),
+        right_press=pinch_calibration.get(
+            "right_press", GESTURE_THRESHOLDS.right_press_threshold
+        ),
+        right_release=pinch_calibration.get(
+            "right_release", GESTURE_THRESHOLDS.right_release_threshold
+        ),
         drag_hold_ms=GESTURE_THRESHOLDS.drag_hold_ms,
         click_max_duration=GESTURE_THRESHOLDS.click_max_duration,
         click_flash_ms=GESTURE_THRESHOLDS.click_flash_ms,
+        min_pinch_ms=GESTURE_THRESHOLDS.min_pinch_ms,
+    )
+    pose_debounce = PoseDebouncer(
+        GESTURE_THRESHOLDS.pose_stable_frames,
+        GESTURE_THRESHOLDS.pose_exit_frames,
+    )
+    mode_state = ModeStateMachine(
+        GESTURE_THRESHOLDS.clutch_hold_ms,
+        GESTURE_THRESHOLDS.double_click_ms,
     )
     scroll = ScrollStateMachine(
         sensitivity=GESTURE_THRESHOLDS.scroll_sensitivity,
@@ -380,11 +570,15 @@ def main() -> None:
     )
     output.start()
     debug_overlay = False
+    overlay_failed = False
     previous_time = time.perf_counter()
     fps = 0.0
     scroll_event = None
     pinch_ratio = None
     raw_position = None
+    pinch_history: deque[tuple[float, float]] = deque(maxlen=90)
+    pinch_events: deque[tuple[float, str, float]] = deque(maxlen=8)
+    pinch_press_timestamp: Optional[float] = None
 
     try:
         while True:
@@ -405,26 +599,58 @@ def main() -> None:
                     GESTURE_THRESHOLDS.palm_anchor_mcp_weight,
                 )
                 timestamp_seconds = timestamp_ms / 1000.0
+                current_pose = classify_hand_pose(
+                    hands[0],
+                    GESTURE_THRESHOLDS.finger_extension_threshold,
+                )
+                active_pose = pose_debounce.update(current_pose)
+                mode_event = mode_state.update_pose(active_pose, timestamp_seconds)
+                if mode_event.drag_started:
+                    output.set_dragging(True)
+                    controller.mouse_down(*cursor_position)
+                    event_log.add(timestamp_seconds, "DRAG START")
+                if mode_event.drag_ended:
+                    output.set_dragging(False)
+                    controller.mouse_up(*cursor_position)
+                    event_log.add(timestamp_seconds, "DRAG END")
                 pinch_ratio = pinch_filter(
-                    normalized_pinch_distance(hands[0]),
+                    left_ratio_median.update(normalized_pinch_distance(hands[0])),
                     timestamp_seconds,
                 )
                 right_ratio = right_filter(
-                    normalized_thumb_middle_distance(hands[0]),
+                    right_ratio_median.update(normalized_thumb_middle_distance(hands[0])),
                     timestamp_seconds,
                 )
-                interaction_event = interaction.update(
-                    pinch_ratio,
-                    right_ratio,
-                    timestamp_seconds,
+                pinch_history.append((timestamp_seconds, pinch_ratio))
+                interaction_event = (
+                    interaction.update(pinch_ratio, right_ratio, timestamp_seconds)
+                    if mode_event.mode == "POINT"
+                    else interaction.reset()
                 )
+                if interaction_event.left_pressed or interaction_event.right_pressed:
+                    pinch_press_timestamp = timestamp_seconds
+                    pinch_events.append(
+                        (timestamp_seconds, "PRESS", 0.0)
+                    )
+                if interaction_event.left_released or interaction_event.right_clicked:
+                    duration = (
+                        (timestamp_seconds - pinch_press_timestamp) * 1000.0
+                        if pinch_press_timestamp is not None
+                        else 0.0
+                    )
+                    pinch_events.append(
+                        (timestamp_seconds, "RELEASE", duration)
+                    )
+                    pinch_press_timestamp = None
                 pinch_event = interaction_event
                 scroll_event = scroll.update(
                     hands[0],
                     timestamp_seconds,
-                    pinch_active=(
-                        interaction.mode is not None
-                    ),
+                    pinch_active=(mode_event.mode != "SCROLL"),
+                ) if mode_event.mode == "SCROLL" else scroll.update(
+                    None,
+                    timestamp_seconds,
+                    pinch_active=True,
                 )
 
                 if GESTURE_THRESHOLDS.pointer_mode == "relative":
@@ -462,6 +688,23 @@ def main() -> None:
                     )
                 else:
                     raise ValueError("pointer_mode must be 'absolute' or 'relative'")
+                if mode_event.mode == "THREE":
+                    centroid = (
+                        sum(hands[0][index][0] for index in (8, 12, 16)) / 3.0,
+                        sum(hands[0][index][1] for index in (8, 12, 16)) / 3.0,
+                        sum(hands[0][index][2] for index in (8, 12, 16)) / 3.0,
+                    )
+                    raw_position = map_pointer_to_screen(
+                        centroid,
+                        frame.shape[1],
+                        frame.shape[0],
+                        screen_width,
+                        screen_height,
+                        GESTURE_THRESHOLDS.active_region_margin,
+                        active_region,
+                        GESTURE_THRESHOLDS.invert_x,
+                        GESTURE_THRESHOLDS.invert_y,
+                    )
                 previous_anchor = anchor
                 previous_pointer_time = timestamp_seconds
                 history.add(raw_position, timestamp_seconds)
@@ -483,33 +726,35 @@ def main() -> None:
                     ) or cursor_position
                 elif interaction_event.left_released:
                     output.set_dragging(False)
-                    if interaction_event.drag_ended:
-                        controller.mouse_up(*press_position)
-                        event_log.add(timestamp_seconds, "DRAG END")
-                    elif interaction_event.left_clicked:
+                    if interaction_event.left_clicked:
                         event_log.add(timestamp_seconds, "CLICK")
                         if args.live:
                             controller.move_mouse(*press_position)
-                            # Send down/up together now that the gesture is confirmed quick.
-                            controller.mouse_down(*press_position)
-                            controller.mouse_up(*press_position)
+                            click_count = mode_state.left_click(timestamp_seconds)
+                            controller.left_click(
+                                *press_position,
+                                click_count=click_count,
+                            )
+                            if click_count == 2:
+                                event_log.add(timestamp_seconds, "DOUBLE CLICK")
                 elif interaction_event.right_clicked:
                     event_log.add(timestamp_seconds, "RIGHT CLICK")
                     controller.right_click(*press_position)
 
-                if interaction.mode == "left" and interaction_event.state == "DRAGGING":
-                    if interaction_event.drag_started:
-                        event_log.add(timestamp_seconds, "DRAG START")
-                        controller.mouse_down(*press_position)
-                    if freeze_frames > 0:
-                        freeze_frames -= 1
-                    else:
-                        cursor_x = x_filter(raw_position[0], timestamp_seconds)
-                        cursor_y = y_filter(raw_position[1], timestamp_seconds)
-                        cursor_position = (cursor_x, cursor_y)
-                        output.set_target(cursor_position)
-                        output.set_dragging(True)
-                elif scroll_event.active:
+                if mode_event.paused:
+                    output.set_enabled(False)
+                    output.set_dragging(False)
+                    if not args.live:
+                        cv2.putText(frame, "PAUSED", (10, 65),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
+                elif mode_event.mode == "THREE":
+                    cursor_x = x_filter(raw_position[0], timestamp_seconds)
+                    cursor_y = y_filter(raw_position[1], timestamp_seconds)
+                    cursor_position = (cursor_x, cursor_y)
+                    output.set_enabled(True)
+                    output.set_dragging(True)
+                    output.set_target(cursor_position)
+                elif mode_event.mode == "SCROLL" and scroll_event.active:
                     output.set_enabled(False)
                     if scroll_event.sent_amount:
                         controller.scroll(
@@ -528,6 +773,8 @@ def main() -> None:
                             (255, 0, 0),
                             2,
                         )
+                elif mode_event.mode != "POINT":
+                    pass
                 elif freeze_frames > 0:
                     freeze_frames -= 1
                 elif is_still:
@@ -543,17 +790,22 @@ def main() -> None:
                     state = interaction_event.state
                     cv2.putText(
                         frame,
-                        state,
+                        f"{active_pose or 'UNKNOWN'} / {mode_event.mode}",
                         (10, 65),
                         cv2.FONT_HERSHEY_SIMPLEX,
-                        1,
-                        (0, 0, 255) if state in ("PINCHING", "DRAGGING") else (0, 255, 0),
+                        1.1,
+                        (0, 255, 255),
                         2,
                     )
             else:
                 previous_anchor = None
                 previous_pointer_time = None
                 interaction_event = interaction.reset()
+                mode_event = mode_state.hand_lost()
+                if mode_event.drag_ended:
+                    output.set_dragging(False)
+                    controller.mouse_up(*cursor_position)
+                    event_log.add(timestamp_ms / 1000.0, "DRAG END")
                 scroll_event = scroll.update(None, timestamp_ms / 1000.0)
                 if interaction_event.drag_ended:
                     output.set_dragging(False)
@@ -586,27 +838,37 @@ def main() -> None:
                 actual_position = (
                     output.actual_position if args.live else cursor_position
                 )
-                draw_debug_overlay(
-                    frame,
-                    raw_position if hands else None,
-                    actual_position,
-                    screen_width,
-                    screen_height,
-                    pinch_ratio if hands else None,
-                    GESTURE_THRESHOLDS.pinch_press_threshold,
-                    GESTURE_THRESHOLDS.pinch_release_threshold,
-                    fps,
-                    (time.perf_counter() - frame_started) * 1000.0,
-                    GESTURE_THRESHOLDS.output_rate_hz if args.live else 0.0,
-                    scroll_event,
-                )
+                try:
+                    draw_debug_overlay(
+                        frame,
+                        raw_position if hands else None,
+                        actual_position,
+                        screen_width,
+                        screen_height,
+                        pinch_ratio if hands else None,
+                        GESTURE_THRESHOLDS.pinch_press_threshold,
+                        GESTURE_THRESHOLDS.pinch_release_threshold,
+                        fps,
+                        (time.perf_counter() - frame_started) * 1000.0,
+                        GESTURE_THRESHOLDS.output_rate_hz if args.live else 0.0,
+                        scroll_event,
+                        pinch_history,
+                        pinch_events,
+                    )
+                except Exception as exc:
+                    print(
+                        f"Debug overlay disabled after drawing error: {exc}",
+                        file=sys.stderr,
+                    )
+                    debug_overlay = False
+                    overlay_failed = True
 
             event_log.draw(frame)
             cv2.imshow("saigai", frame)
             key = cv2.waitKey(1) & 0xFF
             if key == ord("q"):
                 break
-            if key == ord("d"):
+            if key == ord("d") and not overlay_failed:
                 debug_overlay = not debug_overlay
     except KeyboardInterrupt:
         pass
