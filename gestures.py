@@ -53,14 +53,18 @@ def normalized_thumb_middle_distance(
 
 
 class RatioMedianFilter:
-    def __init__(self, size: int = 3) -> None:
-        if size <= 0:
-            raise ValueError("median filter size must be positive")
-        self._values: deque[float] = deque(maxlen=size)
+    def __init__(self, window_ms: float = 100.0) -> None:
+        if window_ms <= 0:
+            raise ValueError("median filter window must be positive")
+        self.window_seconds = window_ms / 1000.0
+        self._values: deque[tuple[float, float]] = deque()
 
-    def update(self, value: float) -> float:
-        self._values.append(float(value))
-        return float(median(self._values))
+    def update(self, value: float, timestamp: Optional[float] = None) -> float:
+        now = monotonic() if timestamp is None else timestamp
+        self._values.append((now, float(value)))
+        while self._values and now - self._values[0][0] > self.window_seconds:
+            self._values.popleft()
+        return float(median(value for _, value in self._values))
 
 
 def calibrated_pinch_thresholds(
@@ -120,6 +124,7 @@ def finger_extension_states(
 def classify_hand_pose(
     landmarks: Sequence[Sequence[float]],
     extension_threshold: float = 1.15,
+    pinch_active: bool = False,
 ) -> str:
     if len(landmarks) <= 20:
         return "UNKNOWN"
@@ -132,10 +137,13 @@ def classify_hand_pose(
         if landmark_distance(landmarks[0], landmarks[3]) > 0
         else False
     )
+    other_three_curled = not (
+        fingers["middle"] or fingers["ring"] or fingers["pinky"]
+    )
+    if other_three_curled and (fingers["index"] or pinch_active):
+        return "POINT"
     if count == 0:
         return "FIST"
-    if count == 1 and fingers["index"]:
-        return "POINT"
     if count == 2 and fingers["index"] and fingers["middle"]:
         return "SCROLL"
     if count == 3 and fingers["index"] and fingers["middle"] and fingers["ring"]:
@@ -150,35 +158,100 @@ def classify_hand_pose(
 
 
 class PoseDebouncer:
-    def __init__(self, stable_frames: int = 5, exit_frames: int = 3) -> None:
-        self.stable_frames = stable_frames
-        self.exit_frames = exit_frames
+    def __init__(self, stable_ms: float = 120.0, exit_ms: float = 100.0) -> None:
+        if stable_ms < 0 or exit_ms < 0:
+            raise ValueError("pose debounce durations must be non-negative")
+        self.stable_seconds = stable_ms / 1000.0
+        self.exit_seconds = exit_ms / 1000.0
         self.active: Optional[str] = None
         self._candidate: Optional[str] = None
-        self._candidate_frames = 0
-        self._exit_frames = 0
+        self._candidate_since: Optional[float] = None
+        self._exit_since: Optional[float] = None
 
-    def update(self, pose: str) -> Optional[str]:
+    def update(self, pose: str, timestamp: Optional[float] = None) -> Optional[str]:
+        now = monotonic() if timestamp is None else timestamp
         if self.active is None:
-            if pose == self._candidate:
-                self._candidate_frames += 1
-            else:
+            if pose != self._candidate:
                 self._candidate = pose
-                self._candidate_frames = 1
-            if self._candidate_frames >= self.stable_frames:
+                self._candidate_since = now
+            if (
+                self._candidate_since is not None
+                and now - self._candidate_since >= self.stable_seconds
+            ):
                 self.active = self._candidate
                 self._candidate = None
-                self._candidate_frames = 0
             return self.active
 
         if pose == self.active:
-            self._exit_frames = 0
+            self._exit_since = None
+            self._candidate = None
+            self._candidate_since = None
             return self.active
-        self._exit_frames += 1
-        if self._exit_frames >= self.exit_frames:
+
+        if pose != self._candidate:
+            self._candidate = pose
+            self._candidate_since = now
+            self._exit_since = now
+        if self._exit_since is not None and now - self._exit_since >= self.exit_seconds:
             self.active = None
-            self._exit_frames = 0
+            if (
+                self._candidate_since is not None
+                and now - self._candidate_since >= self.stable_seconds
+            ):
+                self.active = pose
+                self._candidate = None
+                self._candidate_since = None
+            self._exit_since = None
         return self.active
+
+    def reset(self) -> None:
+        self.active = None
+        self._candidate = None
+        self._candidate_since = None
+        self._exit_since = None
+
+    def force(self, pose: str) -> None:
+        self.active = pose
+        self._candidate = None
+        self._candidate_since = None
+        self._exit_since = None
+
+
+class PointPoseLock:
+    def __init__(self, grace_ms: float = 150.0) -> None:
+        if grace_ms < 0:
+            raise ValueError("pose grace duration must be non-negative")
+        self.grace_seconds = grace_ms / 1000.0
+        self.active = False
+        self._grace_until: Optional[float] = None
+
+    def update(
+        self,
+        pose: Optional[str],
+        pinch_ratio: float,
+        press_threshold: float,
+        release_threshold: float,
+        timestamp: float,
+        point_mode: bool,
+    ) -> bool:
+        if point_mode and pinch_ratio <= press_threshold:
+            self.active = True
+            self._grace_until = None
+        elif self.active and pinch_ratio >= release_threshold:
+            self.active = False
+            self._grace_until = timestamp + self.grace_seconds
+
+        in_grace = (
+            self._grace_until is not None
+            and timestamp <= self._grace_until
+        )
+        if in_grace and timestamp > self._grace_until:
+            self._grace_until = None
+        return pose == "POINT" or self.active or in_grace
+
+    def reset(self) -> None:
+        self.active = False
+        self._grace_until = None
 
 
 @dataclass(frozen=True)
@@ -373,19 +446,29 @@ def relative_pointer_delta(
 
 
 class StillnessLock:
-    def __init__(self, threshold: float) -> None:
-        if threshold < 0:
+    def __init__(self, threshold: float, window_ms: float = 100.0) -> None:
+        if threshold < 0 or window_ms <= 0:
             raise ValueError("stillness threshold must be non-negative")
         self.threshold = threshold
-        self._previous: Optional[Sequence[float]] = None
+        self.window_seconds = window_ms / 1000.0
+        self._positions: deque[tuple[float, Sequence[float]]] = deque()
         self.locked = False
 
-    def update(self, position: Sequence[float]) -> bool:
-        if self._previous is None:
-            self._previous = position
+    def update(
+        self,
+        position: Sequence[float],
+        timestamp: Optional[float] = None,
+    ) -> bool:
+        now = monotonic() if timestamp is None else timestamp
+        self._positions.append((now, position))
+        while (
+            len(self._positions) > 1
+            and now - self._positions[0][0] > self.window_seconds
+        ):
+            self._positions.popleft()
+        if len(self._positions) < 2:
             return False
-        movement = landmark_distance(self._previous, position)
-        self._previous = position
+        movement = landmark_distance(self._positions[0][1], position)
         self.locked = movement <= self.threshold
         return self.locked
 
@@ -563,7 +646,7 @@ class HandInteractionStateMachine:
                     self._press_time = None
                     self.state = "READY"
                     self.press_releases.append((held_ms, 0.0))
-                    return InteractionEvent(state="READY")
+                    return InteractionEvent(state="READY", left_released=True)
                 quick_click = held_ms < self.click_max_duration * 1000.0
                 was_dragging = False
                 self.mode = None
@@ -588,7 +671,7 @@ class HandInteractionStateMachine:
                 self._press_time = None
                 self.state = "READY"
                 self.press_releases.append((held_ms, 0.0))
-                return InteractionEvent(state="READY")
+                return InteractionEvent(state="READY", left_released=True)
             quick_click = held_ms <= self.click_max_duration * 1000.0
             self.mode = None
             self._press_time = None

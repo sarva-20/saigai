@@ -27,7 +27,9 @@ def ensure_model() -> Path:
 
 
 class HandTracker:
-    def __init__(self) -> None:
+    def __init__(self, model_complexity: int = 0) -> None:
+        if model_complexity not in (0, 1, 2):
+            raise ValueError("model_complexity must be 0, 1, or 2")
         self._tasks_detector: Optional[Any] = None
         self._legacy_detector: Optional[Any] = None
         self._using_tasks = hasattr(mp, "tasks")
@@ -50,7 +52,7 @@ class HandTracker:
             self._legacy_detector = mp.solutions.hands.Hands(
                 static_image_mode=False,
                 max_num_hands=2,
-                model_complexity=1,
+                model_complexity=model_complexity,
                 min_detection_confidence=0.5,
                 min_tracking_confidence=0.5,
             )
