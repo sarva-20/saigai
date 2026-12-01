@@ -5,6 +5,7 @@ import time
 from collections import deque
 from pathlib import Path
 from statistics import median
+from threading import Event, Lock, Thread
 from typing import Optional, Tuple
 
 import cv2
@@ -25,21 +26,78 @@ from gestures import (
     calibrated_pinch_thresholds,
     ScrollStateMachine,
     StillnessLock,
-    finger_extension_states,
+    finger_extension_metrics,
+    finger_extension_readout,
     get_pointer_anchor,
     map_pointer_to_screen,
     normalized_pinch_distance,
     normalized_thumb_middle_distance,
     relative_pointer_delta,
+    pinch_input_allowed,
 )
 from tracker import HandTracker, draw_landmarks
 
 
 def read_latest_frame(camera: cv2.VideoCapture) -> Tuple[bool, Optional[np.ndarray]]:
-    """Use a one-frame capture buffer so inference never processes stale frames."""
+    """Read synchronously for calibration paths that do not need a capture worker."""
     if not camera.grab():
         return False, None
     return camera.retrieve()
+
+
+class LatestFrameCapture:
+    def __init__(self, camera: cv2.VideoCapture) -> None:
+        self.camera = camera
+        self._lock = Lock()
+        self._stop = Event()
+        self._thread: Optional[Thread] = None
+        self._frame: Optional[np.ndarray] = None
+        self._grabbed_at: Optional[float] = None
+        self._sequence = 0
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._thread = Thread(
+            target=self._capture_loop,
+            name="saigai-camera-capture",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+            self._thread = None
+
+    def latest(
+        self,
+        after_sequence: int,
+    ) -> Optional[tuple[np.ndarray, float, int]]:
+        with self._lock:
+            if (
+                self._frame is None
+                or self._grabbed_at is None
+                or self._sequence == after_sequence
+            ):
+                return None
+            return self._frame, self._grabbed_at, self._sequence
+
+    def _publish(self, frame: np.ndarray, grabbed_at: float) -> None:
+        with self._lock:
+            self._frame = frame
+            self._grabbed_at = grabbed_at
+            self._sequence += 1
+
+    def _capture_loop(self) -> None:
+        while not self._stop.is_set():
+            success, frame = self.camera.read()
+            grabbed_at = time.perf_counter()
+            if success and frame is not None:
+                self._publish(frame, grabbed_at)
+            else:
+                self._stop.wait(0.005)
 
 
 def clamp_pointer(
@@ -51,6 +109,10 @@ def clamp_pointer(
         max(0.0, min(screen_width - 1.0, position[0])),
         max(0.0, min(screen_height - 1.0, position[1])),
     )
+
+
+def displayed_pose(pose: Optional[str], pinch_active: bool) -> str:
+    return "PINCH" if pinch_active else pose or "UNKNOWN"
 
 
 def draw_status_overlay(
@@ -299,6 +361,8 @@ def draw_debug_overlay(
     pinch_events=None,
     stage_timings=None,
     pinch_rejection: str = "none",
+    finger_metrics=None,
+    capture_age_ms: float = 0.0,
 ) -> None:
     height, width = frame.shape[:2]
 
@@ -371,7 +435,10 @@ def draw_debug_overlay(
 
     cv2.putText(
         frame,
-        f"FPS {fps:.1f}  latency {latency_ms:.1f} ms  output {output_rate_hz:.0f} Hz",
+        (
+            f"FPS {fps:.1f}  latency {latency_ms:.1f} ms  "
+            f"capture age {capture_age_ms:.1f} ms  output {output_rate_hz:.0f} Hz"
+        ),
         (10, 285),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.55,
@@ -382,8 +449,13 @@ def draw_debug_overlay(
     cv2.putText(
         frame,
         "stage ms " + " ".join(
-            f"{name}={timings.get(name, 0.0):.1f}"
-            for name in ("capture", "inference", "gesture", "drawing")
+            f"{label}={timings.get(name, 0.0):.1f}"
+            for name, label in (
+                ("capture_age", "age"),
+                ("inference", "infer"),
+                ("gesture", "gesture"),
+                ("drawing", "draw"),
+            )
         ),
         (10, 308),
         cv2.FONT_HERSHEY_SIMPLEX,
@@ -452,20 +524,18 @@ def draw_debug_overlay(
                     1,
                 )
 
-    if scroll_event is not None:
-        fingers = scroll_event.finger_states or {}
+    if finger_metrics is not None:
         cv2.putText(
             frame,
-            "finger " + " ".join(
-                f"{name[:1].upper()}={'T' if fingers.get(name, False) else 'C'}"
-                for name in ("index", "middle", "ring", "pinky")
-            ),
+            "fingers " + finger_extension_readout(finger_metrics),
             (10, 215),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.55,
             (255, 255, 255),
             1,
         )
+
+    if scroll_event is not None:
         cv2.putText(
             frame,
             (
@@ -534,7 +604,15 @@ def main() -> None:
         run_scroll_selftest()
         return
     controller = Controller(live=args.live)
-    camera = cv2.VideoCapture(0)
+    avfoundation = getattr(cv2, "CAP_AVFOUNDATION", None)
+    camera = (
+        cv2.VideoCapture(0, avfoundation)
+        if avfoundation is not None
+        else cv2.VideoCapture(0)
+    )
+    if not camera.isOpened() and avfoundation is not None:
+        camera.release()
+        camera = cv2.VideoCapture(0)
     camera.set(cv2.CAP_PROP_FRAME_WIDTH, GESTURE_THRESHOLDS.camera_width)
     camera.set(cv2.CAP_PROP_FRAME_HEIGHT, GESTURE_THRESHOLDS.camera_height)
     camera.set(cv2.CAP_PROP_FPS, GESTURE_THRESHOLDS.camera_fps)
@@ -566,6 +644,7 @@ def main() -> None:
             tracker.close()
             cv2.destroyAllWindows()
         return
+    capture = LatestFrameCapture(camera)
     active_region = load_calibration(calibration_path)
     pinch_calibration = load_pinch_calibration(calibration_path)
     x_filter = OneEuroFilter(
@@ -603,6 +682,7 @@ def main() -> None:
         click_max_duration=GESTURE_THRESHOLDS.click_max_duration,
         click_flash_ms=GESTURE_THRESHOLDS.click_flash_ms,
         min_pinch_ms=GESTURE_THRESHOLDS.min_pinch_ms,
+        pinch_open_ms=GESTURE_THRESHOLDS.pinch_open_ms,
     )
     pose_debounce = PoseDebouncer(
         GESTURE_THRESHOLDS.pose_stable_ms,
@@ -649,15 +729,18 @@ def main() -> None:
     pinch_history: deque[tuple[float, float]] = deque()
     pinch_events: deque[tuple[float, str, float]] = deque(maxlen=8)
     pinch_press_timestamp: Optional[float] = None
+    last_capture_sequence = 0
 
+    capture.start()
     try:
         while True:
             frame_started = time.perf_counter()
-            capture_started = time.perf_counter()
-            success, frame = read_latest_frame(camera)
-            capture_ms = (time.perf_counter() - capture_started) * 1000.0
-            if not success or frame is None:
+            newest = capture.latest(last_capture_sequence)
+            if newest is None:
+                time.sleep(0.001)
                 continue
+            frame, grabbed_at, last_capture_sequence = newest
+            capture_age_ms = (time.perf_counter() - grabbed_at) * 1000.0
 
             frame = cv2.flip(frame, 1)
             timestamp_ms = int(time.perf_counter() * 1000)
@@ -677,6 +760,7 @@ def main() -> None:
 
             gesture_ms = 0.0
             pinch_rejection = "none"
+            finger_metrics = None
             if hands:
                 gesture_started = time.perf_counter()
                 anchor = get_pointer_anchor(
@@ -693,11 +777,16 @@ def main() -> None:
                 )
                 pinch_ratio = pinch_filter(raw_left_ratio, timestamp_seconds)
                 right_ratio = right_filter(raw_right_ratio, timestamp_seconds)
+                finger_metrics = finger_extension_metrics(
+                    hands[0],
+                    GESTURE_THRESHOLDS.finger_extension_threshold,
+                )
                 current_pose = classify_hand_pose(
                     hands[0],
                     GESTURE_THRESHOLDS.finger_extension_threshold,
                     pinch_active=pinch_ratio
                     <= interaction.left_press,
+                    finger_metrics=finger_metrics,
                 )
                 current_mode_is_point = (
                     pose_debounce.active == "POINT" or mode_state.mode == "POINT"
@@ -730,7 +819,12 @@ def main() -> None:
                     controller.mouse_up(*cursor_position)
                     event_log.add(timestamp_seconds, "DRAG END")
                 pinch_history.append((timestamp_seconds, pinch_ratio))
-                if mode_event.mode == "POINT":
+                pinch_allowed = pinch_input_allowed(
+                    mode_event.mode,
+                    mode_event.paused,
+                    hand_present=True,
+                )
+                if pinch_allowed:
                     interaction_event = interaction.update(
                         pinch_ratio,
                         right_ratio,
@@ -739,7 +833,7 @@ def main() -> None:
                 else:
                     interaction.reset()
                     interaction_event = InteractionEvent(state="READY")
-                if mode_event.mode != "POINT" and (
+                if not pinch_allowed and (
                     pinch_ratio <= interaction.left_press
                     or right_ratio <= interaction.right_press
                 ):
@@ -768,7 +862,6 @@ def main() -> None:
                         (timestamp_seconds, "RELEASE", duration)
                     )
                     pinch_press_timestamp = None
-                pinch_event = interaction_event
                 scroll_event = scroll.update(
                     hands[0],
                     timestamp_seconds,
@@ -831,12 +924,21 @@ def main() -> None:
                         GESTURE_THRESHOLDS.invert_x,
                         GESTURE_THRESHOLDS.invert_y,
                     )
+                pinch_active_now = interaction.mode is not None
+                pointer_pose = "PINCH" if pinch_active_now else active_pose
+                pointer_pose_enabled = pointer_pose in GESTURE_THRESHOLDS.pointer_poses
                 previous_anchor = anchor
                 previous_pointer_time = timestamp_seconds
-                history.add(raw_position, timestamp_seconds)
+                if (
+                    pointer_pose_enabled
+                    and not pinch_active_now
+                    and not mode_event.paused
+                    and mode_event.mode not in ("SCROLL", "THREE")
+                ):
+                    history.add(raw_position, timestamp_seconds)
                 is_still = stillness.update(anchor, timestamp_seconds)
 
-                if interaction_event.left_pressed:
+                if interaction_event.left_pressed or interaction_event.right_pressed:
                     freeze_until = (
                         timestamp_seconds
                         + GESTURE_THRESHOLDS.pinch_freeze_ms / 1000.0
@@ -845,14 +947,14 @@ def main() -> None:
                         timestamp_seconds,
                         GESTURE_THRESHOLDS.latch_ms,
                     ) or cursor_position
+                    cursor_position = press_position
                     output.set_enabled(True)
                     output.set_dragging(False)
                     output.set_target(press_position)
-                elif interaction_event.right_pressed:
-                    press_position = history.latch(
-                        timestamp_seconds,
-                        GESTURE_THRESHOLDS.latch_ms,
-                    ) or cursor_position
+                elif interaction_event.right_clicked:
+                    event_log.add(timestamp_seconds, "RIGHT CLICK")
+                    if args.live:
+                        controller.right_click(*press_position)
                 elif interaction_event.left_released:
                     output.set_dragging(False)
                     if interaction_event.left_clicked:
@@ -866,9 +968,6 @@ def main() -> None:
                             )
                             if click_count == 2:
                                 event_log.add(timestamp_seconds, "DOUBLE CLICK")
-                elif interaction_event.right_clicked:
-                    event_log.add(timestamp_seconds, "RIGHT CLICK")
-                    controller.right_click(*press_position)
 
                 if mode_event.paused:
                     output.set_enabled(False)
@@ -889,8 +988,11 @@ def main() -> None:
                             cursor_position[1],
                         )
                         event_log.add(timestamp_seconds, "SCROLL")
-                elif mode_event.mode != "POINT":
-                    pass
+                elif interaction.mode is not None:
+                    output.set_enabled(True)
+                    output.set_target(press_position)
+                elif not pointer_pose_enabled:
+                    output.set_enabled(False)
                 elif timestamp_seconds < freeze_until:
                     pass
                 elif is_still:
@@ -902,7 +1004,8 @@ def main() -> None:
                     output.set_enabled(True)
                     output.set_target(cursor_position)
 
-                pose_to_display = active_pose or "UNKNOWN"
+                pose_to_display = displayed_pose(current_pose, pinch_active_now)
+                mode_to_display = "PINCH" if pinch_active_now else mode_state.mode
                 interaction_to_display = (
                     f"SCROLL {scroll_event.delta:+.1f}"
                     if mode_event.mode == "SCROLL" and scroll_event.active
@@ -926,6 +1029,7 @@ def main() -> None:
                     controller.mouse_up(*press_position)
                     event_log.add(timestamp_ms / 1000.0, "DRAG END")
                 pose_to_display = "NO HAND"
+                mode_to_display = mode_state.mode
                 interaction_to_display = interaction.state
 
             frame_timestamp = timestamp_ms / 1000.0
@@ -934,7 +1038,7 @@ def main() -> None:
             draw_status_overlay(
                 frame,
                 pose_to_display,
-                mode_state.mode,
+                mode_to_display,
                 interaction_to_display,
                 mode_state.paused,
                 bool(hands),
@@ -974,12 +1078,14 @@ def main() -> None:
                         pinch_history,
                         pinch_events,
                         {
-                            "capture": capture_ms,
+                            "capture_age": capture_age_ms,
                             "inference": inference_ms,
                             "gesture": gesture_ms,
                             "drawing": drawing_ms,
                         },
                         pinch_rejection,
+                        finger_metrics,
+                        capture_age_ms,
                     )
                 except Exception as exc:
                     print(
@@ -999,6 +1105,7 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        capture.stop()
         camera.release()
         tracker.close()
         output.stop()

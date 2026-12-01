@@ -102,8 +102,24 @@ def finger_extension_states(
     landmarks: Sequence[Sequence[float]],
     threshold: float = 1.15,
 ) -> dict[str, bool]:
+    return {
+        name: extended
+        for name, (extended, _) in finger_extension_metrics(
+            landmarks,
+            threshold,
+        ).items()
+    }
+
+
+def finger_extension_metrics(
+    landmarks: Sequence[Sequence[float]],
+    threshold: float = 1.15,
+) -> dict[str, tuple[bool, float]]:
     if len(landmarks) <= 20:
-        return {name: False for name in ("index", "middle", "ring", "pinky")}
+        return {
+            name: (False, 0.0)
+            for name in ("index", "middle", "ring", "pinky")
+        }
     wrist = landmarks[0]
     values = {}
     for name, tip, pip in (
@@ -114,21 +130,37 @@ def finger_extension_states(
     ):
         tip_distance = landmark_distance(wrist, landmarks[tip])
         pip_distance = landmark_distance(wrist, landmarks[pip])
-        values[name] = (
-            pip_distance > 0
-            and tip_distance / pip_distance >= threshold
-        )
+        ratio = tip_distance / pip_distance if pip_distance > 0 else 0.0
+        values[name] = (ratio >= threshold, ratio)
     return values
+
+
+def finger_extension_readout(
+    metrics: dict[str, tuple[bool, float]],
+) -> str:
+    labels = {"index": "I", "middle": "M", "ring": "R", "pinky": "P"}
+    return " ".join(
+        f"{labels[name]}={extended}({ratio:.3f})"
+        for name, (extended, ratio) in metrics.items()
+    )
 
 
 def classify_hand_pose(
     landmarks: Sequence[Sequence[float]],
     extension_threshold: float = 1.15,
     pinch_active: bool = False,
+    finger_metrics: Optional[dict[str, tuple[bool, float]]] = None,
 ) -> str:
     if len(landmarks) <= 20:
         return "UNKNOWN"
-    fingers = finger_extension_states(landmarks, extension_threshold)
+    metrics = finger_metrics or finger_extension_metrics(
+        landmarks,
+        extension_threshold,
+    )
+    fingers = {
+        name: extended
+        for name, (extended, _) in metrics.items()
+    }
     count = sum(fingers.values())
     thumb_extended = (
         landmark_distance(landmarks[0], landmarks[4])
@@ -378,6 +410,10 @@ class ModeStateMachine:
         )
 
 
+def pinch_input_allowed(mode: str, paused: bool, hand_present: bool) -> bool:
+    return hand_present and not paused and mode not in ("SCROLL", "THREE")
+
+
 def get_pointer_anchor(
     landmarks: Sequence[Sequence[float]],
     anchor: str = "palm",
@@ -568,7 +604,10 @@ class HandInteractionStateMachine:
         click_max_duration: float = 0.30,
         click_flash_ms: float = 400.0,
         min_pinch_ms: float = 40.0,
+        pinch_open_ms: float = 100.0,
     ) -> None:
+        if pinch_open_ms < 0:
+            raise ValueError("pinch_open_ms must be non-negative")
         self.left_press = left_press
         self.left_release = left_release
         self.right_press = right_press
@@ -577,10 +616,15 @@ class HandInteractionStateMachine:
         self.click_max_duration = click_max_duration
         self.click_flash_ms = click_flash_ms
         self.min_pinch_ms = min_pinch_ms
+        self.pinch_open_seconds = pinch_open_ms / 1000.0
         self.mode: Optional[str] = None
         self.state = "READY"
         self._press_time: Optional[float] = None
         self._click_flash_end: Optional[float] = None
+        self._left_open_since: Optional[float] = None
+        self._right_open_since: Optional[float] = None
+        self._left_armed = False
+        self._right_armed = False
         self.press_releases: deque[tuple[float, float]] = deque(maxlen=16)
 
     def reset(self) -> InteractionEvent:
@@ -589,6 +633,7 @@ class HandInteractionStateMachine:
         self.mode = None
         self._press_time = None
         self._click_flash_end = None
+        self._reset_open_gates()
         self.state = "NO HAND"
         return InteractionEvent(
             state="NO HAND",
@@ -602,28 +647,30 @@ class HandInteractionStateMachine:
         right_ratio: float,
         timestamp: float,
     ) -> InteractionEvent:
-        if self.state == "CLICK" and self._click_flash_end is not None:
-            if timestamp >= self._click_flash_end:
-                self.state = "READY"
-                self._click_flash_end = None
-            else:
-                return InteractionEvent(state="CLICK")
+        click_flash = (
+            self.state == "CLICK"
+            and self._click_flash_end is not None
+            and timestamp < self._click_flash_end
+        )
+        if self._click_flash_end is not None and timestamp >= self._click_flash_end:
+            self._click_flash_end = None
 
         if self.mode is None:
-            if left_ratio <= self.left_press and right_ratio <= self.right_press:
-                if left_ratio <= right_ratio:
-                    kind = "left"
-                else:
-                    kind = "right"
-            elif left_ratio <= self.left_press:
+            self._update_open_gates(left_ratio, right_ratio, timestamp)
+            left_ready = self._left_armed and left_ratio <= self.left_press
+            right_ready = self._right_armed and right_ratio <= self.right_press
+            if left_ready and right_ready:
+                kind = "left" if left_ratio <= right_ratio else "right"
+            elif left_ready:
                 kind = "left"
-            elif right_ratio <= self.right_press:
+            elif right_ready:
                 kind = "right"
             else:
-                self.state = "READY"
-                return InteractionEvent(state="READY")
+                self.state = "CLICK" if click_flash else "READY"
+                return InteractionEvent(state=self.state)
 
             self.mode = kind
+            self._reset_open_gates()
             self._press_time = timestamp
             self.state = "PINCHING"
             event = InteractionEvent(state="PINCHING")
@@ -663,7 +710,6 @@ class HandInteractionStateMachine:
                 )
             self.state = "PINCHING"
             return InteractionEvent(state="PINCHING")
-
         if right_ratio >= self.right_release:
             held_ms = elapsed_ms
             if held_ms < self.min_pinch_ms:
@@ -685,6 +731,42 @@ class HandInteractionStateMachine:
             )
         self.state = "PINCHING"
         return InteractionEvent(state="PINCHING")
+
+    def _update_open_gates(
+        self,
+        left_ratio: float,
+        right_ratio: float,
+        timestamp: float,
+    ) -> None:
+        if not self._left_armed:
+            if (
+                self._left_open_since is not None
+                and timestamp - self._left_open_since >= self.pinch_open_seconds
+            ):
+                self._left_armed = True
+            if not self._left_armed and left_ratio > self.left_release:
+                if self._left_open_since is None:
+                    self._left_open_since = timestamp
+            elif not self._left_armed:
+                self._left_open_since = None
+
+        if not self._right_armed:
+            if (
+                self._right_open_since is not None
+                and timestamp - self._right_open_since >= self.pinch_open_seconds
+            ):
+                self._right_armed = True
+            if not self._right_armed and right_ratio > self.right_release:
+                if self._right_open_since is None:
+                    self._right_open_since = timestamp
+            elif not self._right_armed:
+                self._right_open_since = None
+
+    def _reset_open_gates(self) -> None:
+        self._left_open_since = None
+        self._right_open_since = None
+        self._left_armed = False
+        self._right_armed = False
 
 
 @dataclass(frozen=True)

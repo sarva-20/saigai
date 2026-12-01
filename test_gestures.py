@@ -1,10 +1,16 @@
 import unittest
 from unittest.mock import patch
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
 
-from main import draw_debug_overlay, draw_status_overlay
+from main import (
+    LatestFrameCapture,
+    displayed_pose,
+    draw_debug_overlay,
+    draw_status_overlay,
+)
 from gestures import (
     HandInteractionStateMachine,
     ModeStateMachine,
@@ -24,10 +30,21 @@ from gestures import (
     relative_pointer_delta,
     calibrated_pinch_thresholds,
     classify_hand_pose,
+    finger_extension_metrics,
+    finger_extension_readout,
+    pinch_input_allowed,
 )
 
 
 class GestureTests(unittest.TestCase):
+    @staticmethod
+    def arm_open_pinch_gates(
+        interaction: HandInteractionStateMachine,
+        press_at: float,
+    ) -> None:
+        interaction.update(0.8, 0.8, press_at - 0.21)
+        interaction.update(0.8, 0.8, press_at - 0.10)
+
     def test_debug_overlay_handles_float_empty_and_single_point_history(self) -> None:
         histories = (
             [(0.0, 0.1234), (0.1, 0.4567), (0.2, 0.2345)],
@@ -66,6 +83,21 @@ class GestureTests(unittest.TestCase):
 
         self.assertEqual(len(positions), 2)
         self.assertGreaterEqual(positions[1][1] - positions[0][1], 24)
+
+    def test_latest_capture_keeps_only_the_newest_frame(self) -> None:
+        capture = LatestFrameCapture(None)
+        first = np.zeros((2, 2, 3), dtype=np.uint8)
+        newest = np.full((2, 2, 3), 255, dtype=np.uint8)
+        capture._publish(first, 1.0)
+        capture._publish(newest, 2.0)
+
+        result = capture.latest(after_sequence=0)
+        self.assertIsNotNone(result)
+        frame, grabbed_at, sequence = result
+        np.testing.assert_array_equal(frame, newest)
+        self.assertEqual(grabbed_at, 2.0)
+        self.assertEqual(sequence, 2)
+        self.assertIsNone(capture.latest(after_sequence=sequence))
 
     def test_active_region_mapping_and_mirror(self) -> None:
         x, y = map_index_finger_to_screen(
@@ -271,6 +303,7 @@ class GestureTests(unittest.TestCase):
             click_max_duration=0.30,
             click_flash_ms=400,
         )
+        self.arm_open_pinch_gates(state, 0.0)
         pressed = state.update(0.40, 0.70, 0.0)
         self.assertEqual(pressed.state, "PINCHING")
         dragging = state.update(0.40, 0.70, 0.26)
@@ -281,6 +314,7 @@ class GestureTests(unittest.TestCase):
         right = HandInteractionStateMachine(
             0.45, 0.60, 0.48, 0.63, drag_hold_ms=250
         )
+        self.arm_open_pinch_gates(right, 1.0)
         self.assertEqual(right.update(0.70, 0.40, 1.0).state, "PINCHING")
         right_click = right.update(0.70, 0.64, 1.1)
         self.assertTrue(right_click.right_clicked)
@@ -288,9 +322,133 @@ class GestureTests(unittest.TestCase):
         exclusive = HandInteractionStateMachine(
             0.45, 0.60, 0.48, 0.63
         )
+        self.arm_open_pinch_gates(exclusive, 2.0)
         event = exclusive.update(0.40, 0.40, 2.0)
         self.assertEqual(event.state, "PINCHING")
         self.assertTrue(exclusive.mode == "left")
+
+    def test_pinches_are_pose_independent_but_require_open_dwell(self) -> None:
+        ok_hand = self.ok_sign_hand()
+        metrics = finger_extension_metrics(ok_hand)
+        self.assertEqual(classify_hand_pose(ok_hand, finger_metrics=metrics), "UNKNOWN")
+        left_pinch_ratio = normalized_pinch_distance(ok_hand)
+        right_pinch_ratio = normalized_thumb_middle_distance(ok_hand)
+        self.assertLess(left_pinch_ratio, 0.45)
+        self.assertGreater(right_pinch_ratio, 0.63)
+        self.assertTrue(pinch_input_allowed("NONE", paused=False, hand_present=True))
+        self.assertFalse(pinch_input_allowed("SCROLL", False, True))
+        self.assertFalse(pinch_input_allowed("THREE", False, True))
+        self.assertFalse(pinch_input_allowed("NONE", True, True))
+        self.assertFalse(pinch_input_allowed("NONE", False, False))
+
+        interaction = HandInteractionStateMachine(
+            0.45, 0.60, 0.48, 0.63, min_pinch_ms=40, pinch_open_ms=100
+        )
+        self.assertEqual(interaction.update(0.8, 0.8, 0.0).state, "READY")
+        self.assertEqual(interaction.update(0.8, 0.8, 0.11).state, "READY")
+        pressed = interaction.update(left_pinch_ratio, right_pinch_ratio, 0.12)
+        self.assertTrue(pressed.left_pressed)
+        self.assertEqual(displayed_pose("UNKNOWN", interaction.mode is not None), "PINCH")
+        released = interaction.update(0.80, 0.80, 0.22)
+        self.assertTrue(released.left_clicked)
+
+        drifting = HandInteractionStateMachine(
+            0.45, 0.60, 0.48, 0.63, min_pinch_ms=40, pinch_open_ms=100
+        )
+        drift = (
+            (0.70, 0.80, 0.00),
+            (0.62, 0.80, 0.04),
+            (0.58, 0.80, 0.08),
+            (0.52, 0.80, 0.12),
+            (0.44, 0.80, 0.16),
+            (0.40, 0.80, 0.30),
+        )
+        events = [drifting.update(left, right, timestamp) for left, right, timestamp in drift]
+        self.assertFalse(any(event.left_pressed or event.left_clicked for event in events))
+
+    def test_thumb_middle_wins_when_it_is_the_closer_armed_pinch(self) -> None:
+        interaction = HandInteractionStateMachine(
+            0.45, 0.60, 0.48, 0.63, pinch_open_ms=100
+        )
+        self.arm_open_pinch_gates(interaction, 1.0)
+        pressed = interaction.update(0.40, 0.30, 1.0)
+        self.assertTrue(pressed.right_pressed)
+        self.assertEqual(interaction.mode, "right")
+        released = interaction.update(0.80, 0.80, 1.1)
+        self.assertTrue(released.right_clicked)
+
+    def test_finger_readout_uses_classifier_metrics_for_open_fist_and_ok(self) -> None:
+        open_hand = self.pose_hand(4)
+        open_hand[4] = [0.3, 0.0, 0.0]
+        open_hand[3] = [0.1, 0.0, 0.0]
+        fist = self.pose_hand(0)
+        ok_hand = self.ok_sign_hand()
+
+        for hand, expected_pose in (
+            (open_hand, "OPEN"),
+            (fist, "FIST"),
+            (ok_hand, "UNKNOWN"),
+        ):
+            with self.subTest(pose=expected_pose):
+                metrics = finger_extension_metrics(hand)
+                self.assertEqual(
+                    classify_hand_pose(hand, finger_metrics=metrics),
+                    expected_pose,
+                )
+                expected_readout = "fingers " + finger_extension_readout(metrics)
+                text = []
+                scroll_event = SimpleNamespace(
+                    active=False,
+                    finger_states={},
+                    raw_midpoint_delta=0.0,
+                    deadzone_delta=0.0,
+                    scaled_delta=0.0,
+                    sent_amount=0,
+                    delta=0.0,
+                )
+                with patch(
+                    "main.cv2.putText",
+                    side_effect=lambda image, label, *args, **kwargs: (
+                        text.append(label) or image
+                    ),
+                ):
+                    draw_debug_overlay(
+                        np.zeros((480, 640, 3), dtype=np.uint8),
+                        None,
+                        (100.0, 100.0),
+                        640.0,
+                        480.0,
+                        0.3,
+                        0.45,
+                        0.60,
+                        30.0,
+                        10.0,
+                        120.0,
+                        scroll_event=scroll_event,
+                        finger_metrics=metrics,
+                    )
+                self.assertIn(expected_readout, text)
+
+                if expected_pose == "UNKNOWN":
+                    self.assertEqual(displayed_pose(expected_pose, True), "PINCH")
+
+    @staticmethod
+    def ok_sign_hand() -> list[list[float]]:
+        landmarks = [[0.0, 0.0, 0.0] for _ in range(21)]
+        landmarks[5] = [0.2, 0.0, 0.0]
+        landmarks[17] = [-0.2, 0.0, 0.0]
+        landmarks[9] = [0.0, 0.3, 0.0]
+        landmarks[4] = [0.01, 0.01, 0.0]
+        landmarks[3] = [0.04, 0.04, 0.0]
+        landmarks[6] = [0.1, 0.1, 0.0]
+        landmarks[8] = [0.0, 0.0, 0.0]
+        landmarks[10] = [0.1, 0.1, 0.0]
+        landmarks[12] = [0.3, 0.3, 0.0]
+        landmarks[14] = [-0.1, 0.1, 0.0]
+        landmarks[16] = [-0.3, 0.3, 0.0]
+        landmarks[18] = [-0.1, 0.05, 0.0]
+        landmarks[20] = [-0.3, 0.15, 0.0]
+        return landmarks
 
     def test_scroll_remainder_carries_fractional_amount(self) -> None:
         landmarks = self.scroll_hand()
@@ -325,6 +483,7 @@ class GestureTests(unittest.TestCase):
             click_max_duration=0.350,
             min_pinch_ms=40,
         )
+        self.arm_open_pinch_gates(state, 1.0)
         self.assertTrue(state.update(0.40, 0.70, 1.0).left_pressed)
         ignored = state.update(0.61, 0.70, 1.039)
         self.assertEqual(ignored.state, "READY")
@@ -338,6 +497,7 @@ class GestureTests(unittest.TestCase):
             click_max_duration=0.350,
             min_pinch_ms=40,
         )
+        self.arm_open_pinch_gates(click_state, 0.0)
         click_state.update(0.40, 0.70, 0.0)
         under = click_state.update(0.61, 0.70, 0.349)
         self.assertTrue(under.left_clicked)
@@ -348,6 +508,7 @@ class GestureTests(unittest.TestCase):
             click_max_duration=0.350,
             min_pinch_ms=40,
         )
+        self.arm_open_pinch_gates(at_drag, 0.0)
         at_drag.update(0.40, 0.70, 0.0)
         at_boundary = at_drag.update(0.40, 0.70, 0.400)
         self.assertEqual(at_boundary.state, "PINCHING")
@@ -420,6 +581,7 @@ class GestureTests(unittest.TestCase):
         mode = ModeStateMachine()
         mode.update_pose("POINT", 1.0)
         interaction = HandInteractionStateMachine(0.45, 0.60, 0.48, 0.63)
+        self.arm_open_pinch_gates(interaction, 1.01)
         interaction.update(0.40, 0.70, 1.01)
         released = interaction.update(0.61, 0.70, 1.10)
         self.assertTrue(released.left_clicked)

@@ -27,6 +27,9 @@ Without `--live`, saigai draws a preview dot where the cursor would move. Pass
 movement. A quick thumb-index pinch performs a left click; a thumb-middle
 pinch performs a right click. Pinch is click-only. Three-finger drag is
 available in `THREE` pose, and OS events are only sent with `--live`.
+Pinches work independently of the other fingers except during SCROLL, THREE
+drag, pause, or hand loss. Each pinch must be preceded by an open ratio held
+for `pinch_open_ms` before it can register.
 
 With two fingers extended and the ring and pinky curled, vertical movement
 scrolls instead of moving the cursor. Scroll events are also live-only.
@@ -37,7 +40,10 @@ needed. `pointer_mode` can be `absolute` or `relative`; relative mode uses the
 configured gain and speed acceleration.
 
 Press `d` in the preview window to toggle raw/actual pointer positions,
-pinch-ratio thresholds and history, stage timings, FPS, and per-frame latency.
+pinch-ratio thresholds and history, finger extension booleans/ratios, stage
+timings, FPS, and capture age. A capture thread continuously replaces stale
+frames with the latest frame and requests 30 FPS through AVFoundation when
+available.
 Inference runs on a configurable 640x360 copy of the camera frame; the full-size
 frame remains the preview. Adjust inference dimensions and `model_complexity`
 in `config.py` for the installed MediaPipe API. The Tasks API uses its bundled
@@ -63,3 +69,5 @@ Saigai uses time-based debounced hand poses (`pose_stable_ms` and
 `pose_exit_ms`): POINT moves and clicks, SCROLL scrolls, THREE enables
 three-finger drag, FOUR/OPEN/FIST are detected, and a held FIST toggles pause.
 The POINT pose is held through an index pinch and its configured grace period.
+Cursor movement is limited by `pointer_poses` (default `POINT` and `PINCH`);
+`OPEN` remains available for a future gesture.
