@@ -10,6 +10,7 @@ class GestureThresholds:
     pinch_freeze_ms: float = 100.0
     pinch_pose_grace_ms: float = 150.0
     pinch_median_window_ms: float = 100.0
+    pinch_open_ms: float = 100.0
     pinch_min_cutoff: float = 2.0
     pinch_beta: float = 0.02
     drag_hold_ms: float = 400.0
@@ -26,6 +27,7 @@ class GestureThresholds:
     scroll_min_cutoff: float = 1.0
     scroll_beta: float = 0.007
     pointer_anchor: str = "palm"
+    pointer_poses: tuple[str, ...] = ("POINT", "PINCH")
     palm_anchor_mcp_weight: float = 0.70
     pointer_mode: str = "absolute"
     pointer_gain: float = 1.0
