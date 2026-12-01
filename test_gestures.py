@@ -1,12 +1,15 @@
 import unittest
+from unittest.mock import patch
 
+import cv2
 import numpy as np
 
-from main import draw_debug_overlay
+from main import draw_debug_overlay, draw_status_overlay
 from gestures import (
     HandInteractionStateMachine,
     ModeStateMachine,
     PoseDebouncer,
+    PointPoseLock,
     OneEuroFilter,
     PointerHistory,
     RatioMedianFilter,
@@ -48,6 +51,21 @@ class GestureTests(unittest.TestCase):
                     output_rate_hz=120.0,
                     pinch_history=history,
                 )
+
+    def test_status_overlay_uses_separate_lines(self) -> None:
+        frame = np.zeros((480, 640, 3), dtype=np.uint8)
+        positions = []
+        original_put_text = cv2.putText
+
+        def capture_text(image, text, origin, *args, **kwargs):
+            positions.append(origin)
+            return original_put_text(image, text, origin, *args, **kwargs)
+
+        with patch("main.cv2.putText", side_effect=capture_text):
+            draw_status_overlay(frame, "POINT", "POINT", "READY", False, True)
+
+        self.assertEqual(len(positions), 2)
+        self.assertGreaterEqual(positions[1][1] - positions[0][1], 24)
 
     def test_active_region_mapping_and_mirror(self) -> None:
         x, y = map_index_finger_to_screen(
@@ -293,12 +311,12 @@ class GestureTests(unittest.TestCase):
         self.assertAlmostEqual(press, 0.48)
         self.assertAlmostEqual(release, 0.64)
 
-    def test_median_filter_uses_last_three_ratios(self) -> None:
-        median_filter = RatioMedianFilter(3)
-        self.assertEqual(median_filter.update(0.8), 0.8)
-        self.assertEqual(median_filter.update(0.2), 0.5)
-        self.assertEqual(median_filter.update(0.4), 0.4)
-        self.assertEqual(median_filter.update(0.1), 0.2)
+    def test_median_filter_uses_time_window(self) -> None:
+        median_filter = RatioMedianFilter(100)
+        self.assertEqual(median_filter.update(0.8, 0.00), 0.8)
+        self.assertEqual(median_filter.update(0.2, 0.03), 0.5)
+        self.assertEqual(median_filter.update(0.4, 0.06), 0.4)
+        self.assertEqual(median_filter.update(0.1, 0.20), 0.1)
 
     def test_minimum_pinch_duration_guard(self) -> None:
         state = HandInteractionStateMachine(
@@ -310,6 +328,7 @@ class GestureTests(unittest.TestCase):
         self.assertTrue(state.update(0.40, 0.70, 1.0).left_pressed)
         ignored = state.update(0.61, 0.70, 1.039)
         self.assertEqual(ignored.state, "READY")
+        self.assertTrue(ignored.left_released)
         self.assertFalse(ignored.left_clicked)
 
     def test_click_and_drag_boundaries(self) -> None:
@@ -364,17 +383,52 @@ class GestureTests(unittest.TestCase):
             fist[tip] = [0.05, 0.0, 0.0]
         self.assertEqual(classify_hand_pose(fist), "FIST")
 
-    def test_pose_debounce_and_exit_hysteresis(self) -> None:
-        debounce = PoseDebouncer(stable_frames=5, exit_frames=3)
-        active = None
-        for _ in range(4):
-            active = debounce.update("POINT")
-        self.assertIsNone(active)
-        active = debounce.update("POINT")
-        self.assertEqual(active, "POINT")
-        self.assertEqual(debounce.update("SCROLL"), "POINT")
-        self.assertEqual(debounce.update("SCROLL"), "POINT")
-        self.assertIsNone(debounce.update("SCROLL"))
+    def test_pose_debounce_and_exit_hysteresis_are_time_based(self) -> None:
+        debounce = PoseDebouncer(stable_ms=120, exit_ms=100)
+        self.assertIsNone(debounce.update("POINT", 0.0))
+        self.assertIsNone(debounce.update("POINT", 0.10))
+        self.assertEqual(debounce.update("POINT", 0.12), "POINT")
+        self.assertEqual(debounce.update("SCROLL", 0.13), "POINT")
+        self.assertEqual(debounce.update("SCROLL", 0.22), "POINT")
+        self.assertIsNone(debounce.update("SCROLL", 0.23))
+
+    def test_time_debounce_is_similar_at_15_and_30_fps(self) -> None:
+        active_times = []
+        for fps in (15, 30):
+            debounce = PoseDebouncer(stable_ms=120, exit_ms=100)
+            active_at = None
+            timestamp = 0.0
+            while timestamp <= 0.25:
+                if debounce.update("POINT", timestamp) == "POINT":
+                    active_at = timestamp
+                    break
+                timestamp += 1.0 / fps
+            self.assertIsNotNone(active_at)
+            self.assertGreaterEqual(active_at, 0.12)
+            self.assertLess(active_at, 0.12 + 1.0 / fps)
+            active_times.append(active_at)
+        self.assertLessEqual(abs(active_times[0] - active_times[1]), 1.0 / 15)
+
+    def test_point_mode_lock_handles_curled_index_pinch_and_grace(self) -> None:
+        landmarks = self.pose_hand(0)
+        landmarks[0] = [0.0, 0.0, 0.0]
+        landmarks[4] = [0.02, 0.01, 0.0]
+        landmarks[8] = [0.0, 0.0, 0.0]
+        self.assertEqual(classify_hand_pose(landmarks), "FIST")
+        self.assertEqual(classify_hand_pose(landmarks, pinch_active=True), "POINT")
+
+        mode = ModeStateMachine()
+        mode.update_pose("POINT", 1.0)
+        interaction = HandInteractionStateMachine(0.45, 0.60, 0.48, 0.63)
+        interaction.update(0.40, 0.70, 1.01)
+        released = interaction.update(0.61, 0.70, 1.10)
+        self.assertTrue(released.left_clicked)
+
+        lock = PointPoseLock(grace_ms=150)
+        self.assertTrue(lock.update("POINT", 0.40, 0.45, 0.60, 2.0, True))
+        self.assertTrue(lock.update("FIST", 0.61, 0.45, 0.60, 2.01, True))
+        self.assertTrue(lock.update("FIST", 0.90, 0.45, 0.60, 2.15, True))
+        self.assertFalse(lock.update("FIST", 0.90, 0.45, 0.60, 2.161, True))
 
     def test_three_finger_drag_lifecycle_and_hand_loss(self) -> None:
         state = ModeStateMachine(clutch_hold_ms=700)

@@ -24,9 +24,9 @@ enabled later with `python main.py --live`.
 
 Without `--live`, saigai draws a preview dot where the cursor would move. Pass
 `--live` only after verifying the preview, since it enables real Quartz cursor
-movement. Pinch and release performs a left click; holding the pinch while
-moving performs a left-button drag. Clicking and dragging are only enabled with
-`--live`.
+movement. A quick thumb-index pinch performs a left click; a thumb-middle
+pinch performs a right click. Pinch is click-only. Three-finger drag is
+available in `THREE` pose, and OS events are only sent with `--live`.
 
 With two fingers extended and the ring and pinky curled, vertical movement
 scrolls instead of moving the cursor. Scroll events are also live-only.
@@ -36,8 +36,12 @@ when pinching. Set `pointer_anchor` to `fingertip` or `mcp` in `config.py` if
 needed. `pointer_mode` can be `absolute` or `relative`; relative mode uses the
 configured gain and speed acceleration.
 
-Press `d` in the preview window to toggle raw/smoothed pointer positions,
-pinch-ratio thresholds, FPS, and per-frame latency.
+Press `d` in the preview window to toggle raw/actual pointer positions,
+pinch-ratio thresholds and history, stage timings, FPS, and per-frame latency.
+Inference runs on a configurable 640x360 copy of the camera frame; the full-size
+frame remains the preview. Adjust inference dimensions and `model_complexity`
+in `config.py` for the installed MediaPipe API. The Tasks API uses its bundled
+model and does not expose a model-complexity setting.
 
 Use `python main.py --calibrate` to sample the four screen corners. The saved
 `calibration.json` active region is loaded automatically and is ignored by Git.
@@ -55,6 +59,7 @@ Run `python main.py --calibrate-pinch` to sample relaxed and pinched poses twice
 The saved left/right press and release thresholds are loaded from
 `calibration.json` automatically.
 
-Saigai uses debounced hand poses: POINT moves and clicks, SCROLL scrolls,
-THREE enables three-finger drag, FOUR/OPEN/FIST are detected, and a held FIST
-toggles pause. Pinches are click-only; no pinch hold is required for dragging.
+Saigai uses time-based debounced hand poses (`pose_stable_ms` and
+`pose_exit_ms`): POINT moves and clicks, SCROLL scrolls, THREE enables
+three-finger drag, FOUR/OPEN/FIST are detected, and a held FIST toggles pause.
+The POINT pose is held through an index pinch and its configured grace period.

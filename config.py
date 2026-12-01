@@ -7,7 +7,9 @@ class GestureThresholds:
     pinch_press_threshold: float = 0.45
     pinch_release_threshold: float = 0.60
     click_max_duration: float = 0.350
-    pinch_freeze_frames: int = 3
+    pinch_freeze_ms: float = 100.0
+    pinch_pose_grace_ms: float = 150.0
+    pinch_median_window_ms: float = 100.0
     pinch_min_cutoff: float = 2.0
     pinch_beta: float = 0.02
     drag_hold_ms: float = 400.0
@@ -34,6 +36,7 @@ class GestureThresholds:
     output_rate_hz: float = 120.0
     output_smoothing_time_constant: float = 0.08
     stillness_threshold: float = 0.004
+    stillness_window_ms: float = 100.0
     pointer_history_size: int = 32
     latch_ms: float = 120.0
     calibration_file: str = "calibration.json"
@@ -42,12 +45,15 @@ class GestureThresholds:
     camera_width: int = 1280
     camera_height: int = 720
     camera_fps: int = 30
+    inference_width: int = 640
+    inference_height: int = 360
+    model_complexity: int = 0
     extended_finger_margin: float = 0.02
     active_region_margin: float = 0.20
     one_euro_min_cutoff: float = 1.0
     one_euro_beta: float = 0.007
-    pose_stable_frames: int = 5
-    pose_exit_frames: int = 3
+    pose_stable_ms: float = 120.0
+    pose_exit_ms: float = 100.0
     double_click_ms: float = 400.0
     clutch_hold_ms: float = 700.0
 
