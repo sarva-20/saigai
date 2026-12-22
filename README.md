@@ -71,3 +71,7 @@ three-finger drag, FOUR/OPEN/FIST are detected, and a held FIST toggles pause.
 The POINT pose is held through an index pinch and its configured grace period.
 Cursor movement is limited by `pointer_poses` (default `POINT` and `PINCH`);
 `OPEN` remains available for a future gesture.
+FIST is detected from all four fingertip-to-palm ratios (`fist_tip_palm_ratio`,
+default 0.8), suppresses/cancels pinches, and toggles pause after
+`clutch_hold_ms`. Pinch presses are ignored for `fist_guard_ms` after leaving a
+fist. The debug overlay shows the four ratios and the clutch hold progress.

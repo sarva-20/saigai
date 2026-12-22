@@ -11,6 +11,8 @@ class GestureThresholds:
     pinch_pose_grace_ms: float = 150.0
     pinch_median_window_ms: float = 100.0
     pinch_open_ms: float = 100.0
+    fist_tip_palm_ratio: float = 0.8
+    fist_guard_ms: float = 200.0
     pinch_min_cutoff: float = 2.0
     pinch_beta: float = 0.02
     drag_hold_ms: float = 400.0
