@@ -30,6 +30,12 @@ available in `THREE` pose, and OS events are only sent with `--live`.
 Pinches work independently of the other fingers except during SCROLL, THREE
 drag, pause, or hand loss. Each pinch must be preceded by an open ratio held
 for `pinch_open_ms` before it can register.
+Live mode checks macOS Accessibility permission at startup. If it is missing,
+Saigai names the likely host app and continues in preview-only mode. The preview
+shows `LIVE` or `DRY RUN`; press `d` for sent-event counters and the cursor
+output thread's measured rate. Run `python main.py --selftest-move` to sweep the
+real cursor across the screen without opening the camera; this command still
+requires Accessibility permission.
 
 With two fingers extended and the ring and pinky curled, vertical movement
 scrolls instead of moving the cursor. Scroll events are also live-only.
