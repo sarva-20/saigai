@@ -145,14 +145,59 @@ def finger_extension_readout(
     )
 
 
+def fist_tip_palm_ratios(
+    landmarks: Sequence[Sequence[float]],
+) -> dict[str, float]:
+    if len(landmarks) <= 20:
+        raise ValueError("hand landmarks must include all four fingertips")
+    palm_indices = (0, 5, 9, 13, 17)
+    palm_center = tuple(
+        sum(float(landmarks[index][axis]) for index in palm_indices)
+        / len(palm_indices)
+        for axis in range(3)
+    )
+    palm_size = max(
+        landmark_distance(landmarks[0], landmarks[9]),
+        landmark_distance(landmarks[5], landmarks[17]),
+    )
+    if palm_size <= 0:
+        raise ValueError("palm size must be positive")
+    return {
+        name: landmark_distance(landmarks[tip], palm_center) / palm_size
+        for name, tip in (
+            ("index", 8),
+            ("middle", 12),
+            ("ring", 16),
+            ("pinky", 20),
+        )
+    }
+
+
+def is_fist_pose(
+    landmarks: Sequence[Sequence[float]],
+    fist_tip_palm_ratio: float = 0.8,
+) -> bool:
+    if fist_tip_palm_ratio <= 0:
+        raise ValueError("fist_tip_palm_ratio must be positive")
+    if len(landmarks) <= 20:
+        return False
+    return all(
+        ratio < fist_tip_palm_ratio
+        for ratio in fist_tip_palm_ratios(landmarks).values()
+    )
+
+
 def classify_hand_pose(
     landmarks: Sequence[Sequence[float]],
     extension_threshold: float = 1.15,
     pinch_active: bool = False,
     finger_metrics: Optional[dict[str, tuple[bool, float]]] = None,
+    fist_tip_palm_ratio: float = 0.8,
 ) -> str:
     if len(landmarks) <= 20:
         return "UNKNOWN"
+    if is_fist_pose(landmarks, fist_tip_palm_ratio):
+        return "FIST"
     metrics = finger_metrics or finger_extension_metrics(
         landmarks,
         extension_threshold,
@@ -174,8 +219,6 @@ def classify_hand_pose(
     )
     if other_three_curled and (fingers["index"] or pinch_active):
         return "POINT"
-    if count == 0:
-        return "FIST"
     if count == 2 and fingers["index"] and fingers["middle"]:
         return "SCROLL"
     if count == 3 and fingers["index"] and fingers["middle"] and fingers["ring"]:
@@ -294,6 +337,7 @@ class ModeEvent:
     drag_started: bool = False
     drag_ended: bool = False
     clutch_toggled: bool = False
+    clutch_progress: float = 0.0
 
 
 class ModeStateMachine:
@@ -323,7 +367,6 @@ class ModeStateMachine:
             ):
                 self._fist_toggle_done = True
                 self.paused = not self.paused
-                self._fist_start = None
                 if self.dragging:
                     self.dragging = False
                     return ModeEvent(
@@ -332,6 +375,7 @@ class ModeStateMachine:
                         paused=self.paused,
                         drag_ended=True,
                         clutch_toggled=True,
+                        clutch_progress=1.0,
                     )
                 self.mode = "NONE"
                 return ModeEvent(
@@ -339,13 +383,19 @@ class ModeStateMachine:
                     pose=pose,
                     paused=self.paused,
                     clutch_toggled=True,
+                    clutch_progress=1.0,
                 )
         else:
             self._fist_start = None
             self._fist_toggle_done = False
 
         if self.paused:
-            return ModeEvent(mode="NONE", pose=pose or "NO HAND", paused=True)
+            return ModeEvent(
+                mode="NONE",
+                pose=pose or "NO HAND",
+                paused=True,
+                clutch_progress=self.clutch_progress(timestamp),
+            )
 
         if self.dragging and pose != "THREE":
             self.dragging = False
@@ -381,7 +431,21 @@ class ModeStateMachine:
                 )
             self.mode = "NONE"
 
-        return ModeEvent(mode=self.mode, pose=pose or "NO HAND")
+        return ModeEvent(
+            mode=self.mode,
+            pose=pose or "NO HAND",
+            clutch_progress=self.clutch_progress(timestamp),
+        )
+
+    def clutch_progress(self, timestamp: float) -> float:
+        if self._fist_start is None:
+            return 0.0
+        if self._fist_toggle_done:
+            return 1.0
+        return min(
+            max((timestamp - self._fist_start) * 1000.0 / self.clutch_hold_ms, 0.0),
+            1.0,
+        )
 
     def left_click(self, timestamp: float) -> int:
         if self._last_left_click is None:
@@ -591,6 +655,7 @@ class InteractionEvent:
     drag_started: bool = False
     drag_ended: bool = False
     right_clicked: bool = False
+    cancelled: bool = False
 
 
 class HandInteractionStateMachine:
@@ -605,9 +670,10 @@ class HandInteractionStateMachine:
         click_flash_ms: float = 400.0,
         min_pinch_ms: float = 40.0,
         pinch_open_ms: float = 100.0,
+        fist_guard_ms: float = 200.0,
     ) -> None:
-        if pinch_open_ms < 0:
-            raise ValueError("pinch_open_ms must be non-negative")
+        if pinch_open_ms < 0 or fist_guard_ms < 0:
+            raise ValueError("pinch gate durations must be non-negative")
         self.left_press = left_press
         self.left_release = left_release
         self.right_press = right_press
@@ -617,6 +683,7 @@ class HandInteractionStateMachine:
         self.click_flash_ms = click_flash_ms
         self.min_pinch_ms = min_pinch_ms
         self.pinch_open_seconds = pinch_open_ms / 1000.0
+        self.fist_guard_seconds = fist_guard_ms / 1000.0
         self.mode: Optional[str] = None
         self.state = "READY"
         self._press_time: Optional[float] = None
@@ -625,6 +692,7 @@ class HandInteractionStateMachine:
         self._right_open_since: Optional[float] = None
         self._left_armed = False
         self._right_armed = False
+        self._pinch_blocked_until = float("-inf")
         self.press_releases: deque[tuple[float, float]] = deque(maxlen=16)
 
     def reset(self) -> InteractionEvent:
@@ -641,11 +709,26 @@ class HandInteractionStateMachine:
             drag_ended=was_dragging,
         )
 
+    def cancel_for_fist(self, timestamp: float) -> InteractionEvent:
+        was_active = self.mode is not None
+        self.mode = None
+        self._press_time = None
+        self._click_flash_end = None
+        self._reset_open_gates()
+        self._pinch_blocked_until = max(
+            self._pinch_blocked_until,
+            timestamp + self.fist_guard_seconds,
+        )
+        self.state = "READY"
+        return InteractionEvent(state="READY", cancelled=was_active)
+
     def update(
         self,
         left_ratio: float,
         right_ratio: float,
         timestamp: float,
+        left_enabled: bool = True,
+        right_enabled: bool = True,
     ) -> InteractionEvent:
         click_flash = (
             self.state == "CLICK"
@@ -656,9 +739,23 @@ class HandInteractionStateMachine:
             self._click_flash_end = None
 
         if self.mode is None:
-            self._update_open_gates(left_ratio, right_ratio, timestamp)
-            left_ready = self._left_armed and left_ratio <= self.left_press
-            right_ready = self._right_armed and right_ratio <= self.right_press
+            if timestamp < self._pinch_blocked_until:
+                return InteractionEvent(state="READY")
+            self._update_open_gates(
+                left_ratio if left_enabled else float("inf"),
+                right_ratio if right_enabled else float("inf"),
+                timestamp,
+            )
+            left_ready = (
+                left_enabled
+                and self._left_armed
+                and left_ratio <= self.left_press
+            )
+            right_ready = (
+                right_enabled
+                and self._right_armed
+                and right_ratio <= self.right_press
+            )
             if left_ready and right_ready:
                 kind = "left" if left_ratio <= right_ratio else "right"
             elif left_ready:

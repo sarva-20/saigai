@@ -28,6 +28,8 @@ from gestures import (
     StillnessLock,
     finger_extension_metrics,
     finger_extension_readout,
+    fist_tip_palm_ratios,
+    is_fist_pose,
     get_pointer_anchor,
     map_pointer_to_screen,
     normalized_pinch_distance,
@@ -122,6 +124,7 @@ def draw_status_overlay(
     interaction_state: str,
     paused: bool,
     has_hand: bool,
+    clutch_progress: float = 0.0,
 ) -> None:
     lines = [
         f"POSE: {pose if has_hand else 'NO HAND'}",
@@ -147,6 +150,34 @@ def draw_status_overlay(
             font,
             scale,
             (0, 255, 255),
+            1,
+        )
+    bar_left, bar_top = x1 + 8, y2 + 5
+    bar_right, bar_bottom = min(width - 1, x2 - 8), min(height - 1, y2 + 15)
+    if clutch_progress > 0 and bar_right > bar_left and bar_bottom > bar_top:
+        cv2.rectangle(
+            frame,
+            (bar_left, bar_top),
+            (bar_right, bar_bottom),
+            (180, 180, 180),
+            1,
+        )
+        fill_right = bar_left + int((bar_right - bar_left) * clutch_progress)
+        if fill_right > bar_left:
+            cv2.rectangle(
+                frame,
+                (bar_left, bar_top),
+                (fill_right, bar_bottom),
+                (0, 0, 255) if paused else (0, 255, 255),
+                -1,
+            )
+        cv2.putText(
+            frame,
+            f"CLUTCH {clutch_progress * 100:.0f}%",
+            (bar_left, min(height - 1, bar_bottom + 18)),
+            font,
+            0.45,
+            (255, 255, 255),
             1,
         )
 
@@ -363,6 +394,7 @@ def draw_debug_overlay(
     pinch_rejection: str = "none",
     finger_metrics=None,
     capture_age_ms: float = 0.0,
+    fist_ratios=None,
 ) -> None:
     height, width = frame.shape[:2]
 
@@ -534,6 +566,19 @@ def draw_debug_overlay(
             (255, 255, 255),
             1,
         )
+    if fist_ratios is not None:
+        cv2.putText(
+            frame,
+            "fist ratios " + " ".join(
+                f"{name[0].upper()}={ratio:.3f}"
+                for name, ratio in fist_ratios.items()
+            ),
+            (10, 355),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.5,
+            (255, 255, 255),
+            1,
+        )
 
     if scroll_event is not None:
         cv2.putText(
@@ -683,6 +728,7 @@ def main() -> None:
         click_flash_ms=GESTURE_THRESHOLDS.click_flash_ms,
         min_pinch_ms=GESTURE_THRESHOLDS.min_pinch_ms,
         pinch_open_ms=GESTURE_THRESHOLDS.pinch_open_ms,
+        fist_guard_ms=GESTURE_THRESHOLDS.fist_guard_ms,
     )
     pose_debounce = PoseDebouncer(
         GESTURE_THRESHOLDS.pose_stable_ms,
@@ -761,6 +807,7 @@ def main() -> None:
             gesture_ms = 0.0
             pinch_rejection = "none"
             finger_metrics = None
+            fist_ratios = None
             if hands:
                 gesture_started = time.perf_counter()
                 anchor = get_pointer_anchor(
@@ -781,12 +828,18 @@ def main() -> None:
                     hands[0],
                     GESTURE_THRESHOLDS.finger_extension_threshold,
                 )
+                fist_ratios = fist_tip_palm_ratios(hands[0])
+                fist_detected = is_fist_pose(
+                    hands[0],
+                    GESTURE_THRESHOLDS.fist_tip_palm_ratio,
+                )
                 current_pose = classify_hand_pose(
                     hands[0],
                     GESTURE_THRESHOLDS.finger_extension_threshold,
                     pinch_active=pinch_ratio
                     <= interaction.left_press,
                     finger_metrics=finger_metrics,
+                    fist_tip_palm_ratio=GESTURE_THRESHOLDS.fist_tip_palm_ratio,
                 )
                 current_mode_is_point = (
                     pose_debounce.active == "POINT" or mode_state.mode == "POINT"
@@ -799,7 +852,10 @@ def main() -> None:
                     timestamp_seconds,
                     current_mode_is_point,
                 )
-                if pinch_ratio <= interaction.left_press and current_pose == "POINT":
+                if fist_detected:
+                    active_pose = "FIST"
+                    pose_debounce.force("FIST")
+                elif pinch_ratio <= interaction.left_press and current_pose == "POINT":
                     active_pose = "POINT"
                     pose_debounce.force("POINT")
                 elif point_locked and current_mode_is_point:
@@ -823,17 +879,34 @@ def main() -> None:
                     mode_event.mode,
                     mode_event.paused,
                     hand_present=True,
+                ) and not fist_detected
+                index_not_tucked = (
+                    fist_ratios["index"]
+                    > GESTURE_THRESHOLDS.fist_tip_palm_ratio
                 )
-                if pinch_allowed:
+                if fist_detected:
+                    interaction_event = interaction.cancel_for_fist(
+                        timestamp_seconds
+                    )
+                elif interaction.mode == "left" and not index_not_tucked:
+                    interaction_event = interaction.cancel_for_fist(
+                        timestamp_seconds
+                    )
+                    pinch_allowed = False
+                elif pinch_allowed:
                     interaction_event = interaction.update(
                         pinch_ratio,
                         right_ratio,
                         timestamp_seconds,
+                        left_enabled=index_not_tucked,
                     )
                 else:
                     interaction.reset()
                     interaction_event = InteractionEvent(state="READY")
-                if not pinch_allowed and (
+                if interaction_event.cancelled:
+                    pinch_rejection = "blocked: FIST"
+                    pinch_press_timestamp = None
+                elif not pinch_allowed and (
                     pinch_ratio <= interaction.left_press
                     or right_ratio <= interaction.right_press
                 ):
@@ -1042,6 +1115,7 @@ def main() -> None:
                 interaction_to_display,
                 mode_state.paused,
                 bool(hands),
+                mode_event.clutch_progress,
             )
             drawing_ms = (time.perf_counter() - drawing_started) * 1000.0
 
@@ -1086,6 +1160,7 @@ def main() -> None:
                         pinch_rejection,
                         finger_metrics,
                         capture_age_ms,
+                        fist_ratios,
                     )
                 except Exception as exc:
                     print(

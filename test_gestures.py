@@ -32,6 +32,8 @@ from gestures import (
     classify_hand_pose,
     finger_extension_metrics,
     finger_extension_readout,
+    fist_tip_palm_ratios,
+    is_fist_pose,
     pinch_input_allowed,
 )
 
@@ -247,6 +249,29 @@ class GestureTests(unittest.TestCase):
         landmarks[20] = [0.10, -0.10, 0.0]
         return landmarks
 
+    @staticmethod
+    def fist_hand() -> list[list[float]]:
+        landmarks = [[0.0, 0.0, 0.0] for _ in range(21)]
+        landmarks[5] = [0.2, 0.0, 0.0]
+        landmarks[9] = [0.0, 0.2, 0.0]
+        landmarks[13] = [-0.1, 0.1, 0.0]
+        landmarks[17] = [-0.2, 0.0, 0.0]
+        for pip in (6, 10, 14, 18):
+            landmarks[pip] = [0.12, 0.12, 0.0]
+        for tip in (8, 12, 16, 20):
+            landmarks[tip] = [0.02, 0.02, 0.0]
+        landmarks[4] = [0.02, 0.02, 0.0]
+        landmarks[3] = [0.08, 0.08, 0.0]
+        return landmarks
+
+    @staticmethod
+    def point_hand_with_index_out() -> list[list[float]]:
+        landmarks = GestureTests.fist_hand()
+        landmarks[8] = [0.55, 0.1, 0.0]
+        landmarks[6] = [0.2, 0.05, 0.0]
+        landmarks[4] = [0.56, 0.11, 0.0]
+        return landmarks
+
     def test_scroll_pose_requires_extended_index_middle_and_curled_others(self) -> None:
         landmarks = self.scroll_hand()
         self.assertTrue(is_scroll_pose(landmarks))
@@ -330,7 +355,7 @@ class GestureTests(unittest.TestCase):
     def test_pinches_are_pose_independent_but_require_open_dwell(self) -> None:
         ok_hand = self.ok_sign_hand()
         metrics = finger_extension_metrics(ok_hand)
-        self.assertEqual(classify_hand_pose(ok_hand, finger_metrics=metrics), "UNKNOWN")
+        self.assertEqual(classify_hand_pose(ok_hand, finger_metrics=metrics), "OPEN")
         left_pinch_ratio = normalized_pinch_distance(ok_hand)
         right_pinch_ratio = normalized_thumb_middle_distance(ok_hand)
         self.assertLess(left_pinch_ratio, 0.45)
@@ -381,13 +406,13 @@ class GestureTests(unittest.TestCase):
         open_hand = self.pose_hand(4)
         open_hand[4] = [0.3, 0.0, 0.0]
         open_hand[3] = [0.1, 0.0, 0.0]
-        fist = self.pose_hand(0)
+        fist = self.fist_hand()
         ok_hand = self.ok_sign_hand()
 
         for hand, expected_pose in (
             (open_hand, "OPEN"),
             (fist, "FIST"),
-            (ok_hand, "UNKNOWN"),
+            (ok_hand, "OPEN"),
         ):
             with self.subTest(pose=expected_pose):
                 metrics = finger_extension_metrics(hand)
@@ -429,7 +454,7 @@ class GestureTests(unittest.TestCase):
                     )
                 self.assertIn(expected_readout, text)
 
-                if expected_pose == "UNKNOWN":
+                if hand is ok_hand:
                     self.assertEqual(displayed_pose(expected_pose, True), "PINCH")
 
     @staticmethod
@@ -438,10 +463,10 @@ class GestureTests(unittest.TestCase):
         landmarks[5] = [0.2, 0.0, 0.0]
         landmarks[17] = [-0.2, 0.0, 0.0]
         landmarks[9] = [0.0, 0.3, 0.0]
-        landmarks[4] = [0.01, 0.01, 0.0]
+        landmarks[4] = [0.56, 0.11, 0.0]
         landmarks[3] = [0.04, 0.04, 0.0]
         landmarks[6] = [0.1, 0.1, 0.0]
-        landmarks[8] = [0.0, 0.0, 0.0]
+        landmarks[8] = [0.55, 0.10, 0.0]
         landmarks[10] = [0.1, 0.1, 0.0]
         landmarks[12] = [0.3, 0.3, 0.0]
         landmarks[14] = [-0.1, 0.1, 0.0]
@@ -490,6 +515,65 @@ class GestureTests(unittest.TestCase):
         self.assertTrue(ignored.left_released)
         self.assertFalse(ignored.left_clicked)
 
+    def test_fist_suppresses_and_cancels_pinches_with_post_fist_guard(self) -> None:
+        fist = self.fist_hand()
+        self.assertTrue(is_fist_pose(fist))
+        self.assertEqual(classify_hand_pose(fist, pinch_active=True), "FIST")
+        ratios = fist_tip_palm_ratios(fist)
+        self.assertEqual(set(ratios), {"index", "middle", "ring", "pinky"})
+        self.assertTrue(all(ratio < 0.8 for ratio in ratios.values()))
+        fist[4] = [1.0, 1.0, 0.0]
+        self.assertTrue(is_fist_pose(fist))
+
+        interaction = HandInteractionStateMachine(
+            0.45,
+            0.60,
+            0.48,
+            0.63,
+            min_pinch_ms=40,
+            pinch_open_ms=100,
+            fist_guard_ms=200,
+        )
+        idle = HandInteractionStateMachine(
+            0.45,
+            0.60,
+            0.48,
+            0.63,
+            pinch_open_ms=100,
+            fist_guard_ms=200,
+        )
+        idle.cancel_for_fist(0.95)
+        self.assertFalse(idle.update(0.4, 0.4, 0.96).left_pressed)
+        self.arm_open_pinch_gates(interaction, 1.0)
+        self.assertTrue(interaction.update(0.40, 0.8, 1.0).left_pressed)
+        cancelled = interaction.cancel_for_fist(1.05)
+        self.assertTrue(cancelled.cancelled)
+        self.assertFalse(cancelled.left_clicked)
+        self.assertEqual(interaction.update(0.8, 0.8, 1.10).state, "READY")
+        self.assertEqual(interaction.update(0.4, 0.8, 1.30).state, "READY")
+        interaction.update(0.8, 0.8, 1.31)
+        interaction.update(0.8, 0.8, 1.42)
+        self.assertTrue(interaction.update(0.4, 0.8, 1.43).left_pressed)
+
+    def test_index_pinch_with_index_out_and_other_fingers_curled_is_not_fist(self) -> None:
+        hand = self.point_hand_with_index_out()
+        ratios = fist_tip_palm_ratios(hand)
+        self.assertGreater(ratios["index"], 0.8)
+        self.assertTrue(all(ratios[name] < 0.8 for name in ("middle", "ring", "pinky")))
+        self.assertFalse(is_fist_pose(hand))
+        self.assertEqual(classify_hand_pose(hand), "POINT")
+        left_ratio = normalized_pinch_distance(hand)
+        right_ratio = normalized_thumb_middle_distance(hand)
+        self.assertLess(left_ratio, 0.45)
+        interaction = HandInteractionStateMachine(
+            0.45, 0.60, 0.48, 0.63, min_pinch_ms=40
+        )
+        self.arm_open_pinch_gates(interaction, 1.0)
+        self.assertTrue(interaction.update(left_ratio, right_ratio, 1.0).left_pressed)
+        self.assertTrue(
+            interaction.update(0.8, 0.8, 1.1).left_clicked
+        )
+
     def test_click_and_drag_boundaries(self) -> None:
         click_state = HandInteractionStateMachine(
             0.45, 0.60, 0.48, 0.63,
@@ -516,6 +600,10 @@ class GestureTests(unittest.TestCase):
     @staticmethod
     def pose_hand(count: int) -> list[list[float]]:
         landmarks = [[0.0, 0.0, 0.0] for _ in range(21)]
+        landmarks[5] = [0.2, 0.0, 0.0]
+        landmarks[9] = [0.0, 0.2, 0.0]
+        landmarks[13] = [-0.1, 0.1, 0.0]
+        landmarks[17] = [-0.2, 0.0, 0.0]
         wrists = (8, 12, 16, 20)
         pips = (6, 10, 14, 18)
         for finger, (tip, pip) in enumerate(zip(wrists, pips)):
@@ -539,9 +627,7 @@ class GestureTests(unittest.TestCase):
         open_hand[4] = [0.3, 0.0, 0.0]
         open_hand[3] = [0.1, 0.0, 0.0]
         self.assertEqual(classify_hand_pose(open_hand), "OPEN")
-        fist = self.pose_hand(0)
-        for tip in (8, 12, 16, 20):
-            fist[tip] = [0.05, 0.0, 0.0]
+        fist = self.fist_hand()
         self.assertEqual(classify_hand_pose(fist), "FIST")
 
     def test_pose_debounce_and_exit_hysteresis_are_time_based(self) -> None:
@@ -571,12 +657,9 @@ class GestureTests(unittest.TestCase):
         self.assertLessEqual(abs(active_times[0] - active_times[1]), 1.0 / 15)
 
     def test_point_mode_lock_handles_curled_index_pinch_and_grace(self) -> None:
-        landmarks = self.pose_hand(0)
-        landmarks[0] = [0.0, 0.0, 0.0]
-        landmarks[4] = [0.02, 0.01, 0.0]
-        landmarks[8] = [0.0, 0.0, 0.0]
-        self.assertEqual(classify_hand_pose(landmarks), "FIST")
-        self.assertEqual(classify_hand_pose(landmarks, pinch_active=True), "POINT")
+        landmarks = self.point_hand_with_index_out()
+        self.assertFalse(is_fist_pose(landmarks))
+        self.assertEqual(classify_hand_pose(landmarks), "POINT")
 
         mode = ModeStateMachine()
         mode.update_pose("POINT", 1.0)
@@ -616,11 +699,17 @@ class GestureTests(unittest.TestCase):
     def test_clutch_toggle_timing(self) -> None:
         state = ModeStateMachine(clutch_hold_ms=700)
         state.update_pose("FIST", 0.0)
+        short_hold = state.update_pose("FIST", 0.300)
+        self.assertFalse(short_hold.clutch_toggled)
+        self.assertAlmostEqual(short_hold.clutch_progress, 300 / 700)
         state.update_pose("FIST", 0.699)
         self.assertFalse(state.paused)
         toggled = state.update_pose("FIST", 0.700)
         self.assertTrue(toggled.clutch_toggled)
         self.assertTrue(state.paused)
+        held = state.update_pose("FIST", 0.900)
+        self.assertFalse(held.clutch_toggled)
+        self.assertEqual(held.clutch_progress, 1.0)
         state.update_pose("POINT", 1.0)
         resumed = state.update_pose("FIST", 1.1)
         resumed = state.update_pose("FIST", 1.800)
