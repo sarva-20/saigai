@@ -11,7 +11,7 @@ from typing import Optional, Tuple
 import cv2
 import numpy as np
 
-from controller import Controller, CursorOutput
+from controller import Controller, CursorOutput, resolve_live_mode
 from config import GESTURE_THRESHOLDS
 from gestures import (
     OneEuroFilter,
@@ -180,6 +180,37 @@ def draw_status_overlay(
             (255, 255, 255),
             1,
         )
+
+
+def draw_live_badge(frame: np.ndarray, live: bool) -> None:
+    label = "LIVE" if live else "DRY RUN"
+    color = (0, 150, 0) if live else (90, 90, 90)
+    height, width = frame.shape[:2]
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    scale = 0.6
+    thickness = 2
+    (text_width, text_height), baseline = cv2.getTextSize(
+        label,
+        font,
+        scale,
+        thickness,
+    )
+    right = width - 12
+    left = max(0, right - text_width - 20)
+    top = 10
+    bottom = min(height - 1, top + text_height + baseline + 10)
+    overlay = frame.copy()
+    cv2.rectangle(overlay, (left, top), (right, bottom), color, -1)
+    cv2.addWeighted(overlay, 0.8, frame, 0.2, 0, frame)
+    cv2.putText(
+        frame,
+        label,
+        (left + 10, min(height - 1, top + text_height + 3)),
+        font,
+        scale,
+        (255, 255, 255),
+        thickness,
+    )
 
 
 class EventLog:
@@ -395,6 +426,8 @@ def draw_debug_overlay(
     finger_metrics=None,
     capture_age_ms: float = 0.0,
     fist_ratios=None,
+    event_counters=None,
+    actual_output_hz: float = 0.0,
 ) -> None:
     height, width = frame.shape[:2]
 
@@ -504,6 +537,25 @@ def draw_debug_overlay(
         (255, 255, 255),
         1,
     )
+    counters = event_counters or {
+        "moves": 0,
+        "clicks": 0,
+        "scrolls": 0,
+        "drags": 0,
+    }
+    cv2.putText(
+        frame,
+        (
+            f"sent move={counters['moves']} click={counters['clicks']} "
+            f"scroll={counters['scrolls']} drag={counters['drags']}  "
+            f"output actual={actual_output_hz:.1f} Hz"
+        ),
+        (10, 378),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.5,
+        (255, 255, 255),
+        1,
+    )
 
     if pinch_history:
         graph_x, graph_y, graph_width, graph_height = 260, 95, 300, 90
@@ -606,7 +658,9 @@ def draw_debug_overlay(
 
 
 def run_scroll_selftest() -> None:
-    controller = Controller(live=True)
+    controller = Controller(live=resolve_live_mode(True))
+    if not controller.is_live:
+        return
     screen_width, screen_height = controller.screen_size()
     print("Posting scroll self-test events: down/up every 0.5 seconds")
     started = time.monotonic()
@@ -616,6 +670,21 @@ def run_scroll_selftest() -> None:
         print("scroll", "down" if direction > 0 else "up")
         time.sleep(0.5)
         direction *= -1
+
+
+def run_move_selftest() -> None:
+    controller = Controller(live=resolve_live_mode(True))
+    if not controller.is_live:
+        return
+    screen_width, screen_height = controller.screen_size()
+    start_x = screen_width * 0.1
+    end_x = screen_width * 0.9
+    y = screen_height / 2
+    print("Moving the real cursor across the screen for about 1.2 seconds.")
+    for index in range(120):
+        x = start_x + (end_x - start_x) * index / 119
+        controller.move_mouse(x, y)
+        time.sleep(0.01)
 
 
 def parse_args() -> argparse.Namespace:
@@ -636,6 +705,11 @@ def parse_args() -> argparse.Namespace:
         help="post alternating down/up scroll events for 5 seconds without a camera",
     )
     parser.add_argument(
+        "--selftest-move",
+        action="store_true",
+        help="sweep the real cursor across the screen without opening the camera",
+    )
+    parser.add_argument(
         "--calibrate-pinch",
         action="store_true",
         help="calibrate left and right pinch thresholds",
@@ -648,7 +722,10 @@ def main() -> None:
     if args.selftest_scroll:
         run_scroll_selftest()
         return
-    controller = Controller(live=args.live)
+    if args.selftest_move:
+        run_move_selftest()
+        return
+    controller = Controller(live=resolve_live_mode(args.live))
     avfoundation = getattr(cv2, "CAP_AVFOUNDATION", None)
     camera = (
         cv2.VideoCapture(0, avfoundation)
@@ -1026,13 +1103,13 @@ def main() -> None:
                     output.set_target(press_position)
                 elif interaction_event.right_clicked:
                     event_log.add(timestamp_seconds, "RIGHT CLICK")
-                    if args.live:
+                    if controller.is_live:
                         controller.right_click(*press_position)
                 elif interaction_event.left_released:
                     output.set_dragging(False)
                     if interaction_event.left_clicked:
                         event_log.add(timestamp_seconds, "CLICK")
-                        if args.live:
+                        if controller.is_live:
                             controller.move_mouse(*press_position)
                             click_count = mode_state.left_click(timestamp_seconds)
                             controller.left_click(
@@ -1117,6 +1194,7 @@ def main() -> None:
                 bool(hands),
                 mode_event.clutch_progress,
             )
+            draw_live_badge(frame, controller.is_live)
             drawing_ms = (time.perf_counter() - drawing_started) * 1000.0
 
             current_time = time.perf_counter()
@@ -1133,7 +1211,7 @@ def main() -> None:
             )
             if debug_overlay:
                 actual_position = (
-                    output.actual_position if args.live else cursor_position
+                    output.actual_position if controller.is_live else cursor_position
                 )
                 try:
                     draw_debug_overlay(
@@ -1147,7 +1225,9 @@ def main() -> None:
                         interaction.left_release,
                         fps,
                         (time.perf_counter() - frame_started) * 1000.0,
-                        GESTURE_THRESHOLDS.output_rate_hz if args.live else 0.0,
+                        GESTURE_THRESHOLDS.output_rate_hz
+                        if controller.is_live
+                        else 0.0,
                         scroll_event,
                         pinch_history,
                         pinch_events,
@@ -1161,6 +1241,8 @@ def main() -> None:
                         finger_metrics,
                         capture_age_ms,
                         fist_ratios,
+                        controller.event_counters.snapshot(),
+                        output.actual_hz,
                     )
                 except Exception as exc:
                     print(
