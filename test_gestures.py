@@ -125,6 +125,32 @@ class GestureTests(unittest.TestCase):
         self.assertGreater(right_up[0], x)
         self.assertEqual(right_up[1], y)
 
+    def test_pointer_mapping_uses_main_display_point_origin(self) -> None:
+        self.assertEqual(
+            map_index_finger_to_screen(
+                (0.8, 0.2, 0.0),
+                frame_width=640,
+                frame_height=360,
+                screen_width=1440,
+                screen_height=900,
+                active_region_margin=0.20,
+                screen_origin=(-1440, 32),
+            ),
+            (-1.0, 32.0),
+        )
+        self.assertEqual(
+            map_index_finger_to_screen(
+                (0.2, 0.8, 0.0),
+                640,
+                360,
+                1440,
+                900,
+                0.20,
+                screen_origin=(-1440, 32),
+            ),
+            (-1440.0, 931.0),
+        )
+
     def test_pointer_anchor_defaults_to_palm_and_supports_fingertip(self) -> None:
         landmarks = [[0.0, 0.0, 0.0] for _ in range(21)]
         landmarks[0] = [0.0, 0.0, 0.0]
@@ -164,8 +190,8 @@ class GestureTests(unittest.TestCase):
             invert_x=True,
             invert_y=True,
         )
-        self.assertEqual(normal, (1000.0, 0.0))
-        self.assertEqual(inverted, (0.0, 500.0))
+        self.assertEqual(normal, (999.0, 0.0))
+        self.assertEqual(inverted, (0.0, 499.0))
 
     def test_stillness_lock_releases_after_motion(self) -> None:
         lock = StillnessLock(0.01)

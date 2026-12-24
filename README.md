@@ -45,6 +45,14 @@ when pinching. Set `pointer_anchor` to `fingertip` or `mcp` in `config.py` if
 needed. `pointer_mode` can be `absolute` or `relative`; relative mode uses the
 configured gain and speed acceleration.
 
+Live pointer coordinates are mapped and clamped in macOS screen points using
+`CGDisplayBounds(CGMainDisplayID())`. Saigai targets the main display only;
+secondary displays are not included in the gesture mapping. At startup, it logs
+the requested/effective live state, whether the output thread started, and the
+main display bounds. Pass `--log-events` with `--live` to print the first 30
+posted event types and coordinates, followed by an event-rate and last-position
+summary each second. The same option works with either self-test command.
+
 Press `d` in the preview window to toggle raw/actual pointer positions,
 pinch-ratio thresholds and history, finger extension booleans/ratios, stage
 timings, FPS, and capture age. A capture thread continuously replaces stale

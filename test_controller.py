@@ -1,12 +1,12 @@
 import sys
 import time
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from controller import Controller, CursorOutput, resolve_live_mode
+from controller import Controller, CursorOutput, PostedEventLogger, resolve_live_mode
 
 
 class ControllerTests(unittest.TestCase):
@@ -34,6 +34,7 @@ class ControllerTests(unittest.TestCase):
 
     def test_controller_counts_posted_event_categories(self) -> None:
         posted = []
+        posted_types = []
 
         def create_mouse_event(_source, event_type, point, button):
             return (event_type, point, button)
@@ -55,9 +56,14 @@ class ControllerTests(unittest.TestCase):
             CGEventCreateScrollWheelEvent=lambda *args: ("scroll", args),
             CGEventSetIntegerValueField=lambda *args: None,
             CGEventSetLocation=lambda *args: None,
-            CGEventPost=lambda _tap, event: posted.append(event),
         )
-        controller = Controller(live=True)
+        controller = Controller(
+            live=True,
+            event_poster=lambda event_type, position, _quartz, event: (
+                posted_types.append((event_type, position)),
+                posted.append(event),
+            ),
+        )
 
         with patch.dict(sys.modules, {"Quartz": quartz}):
             controller.move_mouse(10, 20)
@@ -74,6 +80,60 @@ class ControllerTests(unittest.TestCase):
             {"moves": 1, "clicks": 4, "scrolls": 1, "drags": 3},
         )
         self.assertEqual(len(posted), 11)
+        self.assertEqual(
+            [event_type for event_type, _ in posted_types],
+            [
+                "mouse_moved",
+                "left_mouse_down",
+                "left_mouse_dragged",
+                "left_mouse_up",
+                "left_mouse_down",
+                "left_mouse_up",
+                "left_mouse_down",
+                "left_mouse_up",
+                "right_mouse_down",
+                "right_mouse_up",
+                "scroll",
+            ],
+        )
+        self.assertTrue(all(position is not None for _, position in posted_types))
+
+    def test_main_display_bounds_include_origin(self) -> None:
+        bounds = SimpleNamespace(
+            origin=SimpleNamespace(x=-1200.0, y=40.0),
+            size=SimpleNamespace(width=1200.0, height=800.0),
+        )
+        quartz = SimpleNamespace(
+            CGDisplayBounds=lambda _display: bounds,
+            CGMainDisplayID=lambda: 1,
+        )
+        controller = Controller(live=True)
+        with patch.dict(sys.modules, {"Quartz": quartz}):
+            self.assertEqual(
+                controller.screen_bounds(),
+                (-1200.0, 40.0, 1200.0, 800.0),
+            )
+            self.assertEqual(controller.screen_size(), (1200.0, 800.0))
+
+    def test_event_logger_limits_details_and_reports_rate_summaries(self) -> None:
+        output = StringIO()
+        ticks = iter(index * 0.1 for index in range(32))
+        with (
+            patch("controller.monotonic", side_effect=lambda: next(ticks)),
+            redirect_stdout(output),
+        ):
+            logger = PostedEventLogger()
+            for index in range(31):
+                logger.record("mouse_moved", (float(index), 20.0))
+
+        lines = output.getvalue().splitlines()
+        self.assertIn("Saigai event 1: mouse_moved", lines[0])
+        self.assertTrue(any("Saigai event 30:" in line for line in lines))
+        self.assertFalse(any("Saigai event 31:" in line for line in lines))
+        self.assertGreaterEqual(
+            sum("Saigai event summary:" in line for line in lines),
+            3,
+        )
 
     def test_event_posting_failure_is_logged_once_and_disables_live(self) -> None:
         quartz = SimpleNamespace(
@@ -108,6 +168,17 @@ class ControllerTests(unittest.TestCase):
             output._record_output(start + index * 0.01)
 
         self.assertAlmostEqual(output.actual_hz, 100.0, delta=1.0)
+
+    def test_live_output_thread_runs_while_pointer_output_is_gated(self) -> None:
+        output = CursorOutput(Controller(live=True), (100.0, 100.0), rate_hz=100.0)
+        output.set_enabled(False)
+        output.start()
+        try:
+            time.sleep(0.03)
+            self.assertTrue(output.running)
+            self.assertEqual(output.target_position, (100.0, 100.0))
+        finally:
+            output.stop()
 
     def test_cursor_output_thread_logs_failure_and_stops(self) -> None:
         controller = Controller(live=True)
