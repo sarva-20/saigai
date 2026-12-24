@@ -988,8 +988,9 @@ def map_pointer_to_screen(
     active_region: Optional[Tuple[float, float, float, float]] = None,
     invert_x: bool = False,
     invert_y: bool = False,
+    screen_origin: Tuple[float, float] = (0.0, 0.0),
 ) -> Tuple[float, float]:
-    """Map normalized landmark 8 coordinates into the active screen region."""
+    """Map normalized landmark coordinates into main-display screen points."""
     if not 0.0 <= active_region_margin < 0.5:
         raise ValueError("active_region_margin must be between 0 and 0.5")
     if frame_width <= 0 or frame_height <= 0:
@@ -1016,7 +1017,13 @@ def map_pointer_to_screen(
         normalized_x = 1.0 - normalized_x
     if invert_y:
         normalized_y = 1.0 - normalized_y
-    return normalized_x * screen_width, normalized_y * screen_height
+    origin_x, origin_y = screen_origin
+    x = origin_x + normalized_x * screen_width
+    y = origin_y + normalized_y * screen_height
+    return (
+        max(origin_x, min(origin_x + screen_width - 1.0, x)),
+        max(origin_y, min(origin_y + screen_height - 1.0, y)),
+    )
 
 
 def map_index_finger_to_screen(*args, **kwargs) -> Tuple[float, float]:

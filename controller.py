@@ -6,7 +6,43 @@ from dataclasses import dataclass, field
 from math import exp
 from threading import Event, Lock, Thread
 from time import monotonic
-from typing import Optional
+from typing import Callable, Optional
+
+
+class PostedEventLogger:
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._started_at: Optional[float] = None
+        self._interval_count = 0
+        self._event_count = 0
+        self._last_position: Optional[tuple[float, float]] = None
+
+    def record(
+        self,
+        event_type: str,
+        position: Optional[tuple[float, float]],
+    ) -> None:
+        now = monotonic()
+        with self._lock:
+            started_at = self._started_at
+            if started_at is None:
+                self._started_at = now
+                started_at = now
+            self._event_count += 1
+            self._interval_count += 1
+            if position is not None:
+                self._last_position = position
+            if self._event_count <= 30:
+                print(f"Saigai event {self._event_count}: {event_type} {position}")
+            if now - started_at >= 1.0:
+                elapsed = now - started_at
+                print(
+                    "Saigai event summary: "
+                    f"{self._interval_count / elapsed:.1f} events/s, "
+                    f"last_position={self._last_position}"
+                )
+                self._started_at = now
+                self._interval_count = 0
 
 
 class EventCounters:
@@ -54,6 +90,20 @@ class Controller:
     live: bool = False
     screen_width: Optional[float] = None
     screen_height: Optional[float] = None
+    screen_origin_x: Optional[float] = None
+    screen_origin_y: Optional[float] = None
+    log_events: bool = False
+    event_poster: Optional[
+        Callable[
+            [str, Optional[tuple[float, float]], object, object],
+            None,
+        ]
+    ] = field(default=None, compare=False, repr=False)
+    event_logger: PostedEventLogger = field(
+        default_factory=PostedEventLogger,
+        compare=False,
+        repr=False,
+    )
     event_counters: EventCounters = field(
         default_factory=EventCounters,
         compare=False,
@@ -74,14 +124,28 @@ class Controller:
         return self.live and not self.error_reporter.failed
 
     def screen_size(self) -> tuple[float, float]:
+        _, _, width, height = self.screen_bounds()
+        return width, height
+
+    def screen_bounds(self) -> tuple[float, float, float, float]:
         if self.screen_width is not None and self.screen_height is not None:
-            return self.screen_width, self.screen_height
+            return (
+                self.screen_origin_x or 0.0,
+                self.screen_origin_y or 0.0,
+                self.screen_width,
+                self.screen_height,
+            )
 
         try:
             import Quartz
 
             bounds = Quartz.CGDisplayBounds(Quartz.CGMainDisplayID())
-            return bounds.size.width, bounds.size.height
+            return (
+                float(bounds.origin.x),
+                float(bounds.origin.y),
+                float(bounds.size.width),
+                float(bounds.size.height),
+            )
         except ImportError as exc:
             raise RuntimeError("Quartz mouse control requires macOS") from exc
 
@@ -97,13 +161,14 @@ class Controller:
             point,
             quartz.kCGMouseButtonLeft,
         )
-        self._post_event(quartz, event)
+        self._post_event(quartz, event, "mouse_moved", (x, y))
         self.event_counters.increment("moves")
         return True
 
     def _mouse_event(
         self,
         event_type: int,
+        event_name: str,
         x: float,
         y: float,
         category: str,
@@ -119,7 +184,7 @@ class Controller:
             point,
             quartz.kCGMouseButtonLeft,
         )
-        self._post_event(quartz, event)
+        self._post_event(quartz, event, event_name, (x, y))
         self.event_counters.increment(category)
         return True
 
@@ -128,6 +193,7 @@ class Controller:
             return False
         return self._mouse_event(
             self._quartz().kCGEventLeftMouseDown,
+            "left_mouse_down",
             x,
             y,
             "drags",
@@ -138,6 +204,7 @@ class Controller:
             return False
         return self._mouse_event(
             self._quartz().kCGEventLeftMouseDragged,
+            "left_mouse_dragged",
             x,
             y,
             "drags",
@@ -148,6 +215,7 @@ class Controller:
             return False
         return self._mouse_event(
             self._quartz().kCGEventLeftMouseUp,
+            "left_mouse_up",
             x,
             y,
             "drags",
@@ -168,7 +236,16 @@ class Controller:
                 point,
                 quartz.kCGMouseButtonRight,
             )
-            self._post_event(quartz, event)
+            self._post_event(
+                quartz,
+                event,
+                (
+                    "right_mouse_down"
+                    if event_type == quartz.kCGEventRightMouseDown
+                    else "right_mouse_up"
+                ),
+                (x, y),
+            )
         self.event_counters.increment("clicks")
         return True
 
@@ -192,7 +269,16 @@ class Controller:
                 quartz.kCGMouseEventClickState,
                 click_count,
             )
-            self._post_event(quartz, event)
+            self._post_event(
+                quartz,
+                event,
+                (
+                    "left_mouse_down"
+                    if event_type == quartz.kCGEventLeftMouseDown
+                    else "left_mouse_up"
+                ),
+                (x, y),
+            )
         self.event_counters.increment("clicks", click_count)
         return True
 
@@ -215,7 +301,7 @@ class Controller:
                     y=float(y if y is not None else 0),
                 ),
             )
-        self._post_event(quartz, event)
+        self._post_event(quartz, event, "scroll", (x or 0.0, y or 0.0))
         self.event_counters.increment("scrolls")
         return True
 
@@ -228,11 +314,22 @@ class Controller:
             raise error from exc
         return Quartz
 
-    def _post_event(self, quartz, event) -> None:
+    def _post_event(
+        self,
+        quartz,
+        event,
+        event_type: str,
+        position: Optional[tuple[float, float]],
+    ) -> None:
         try:
             if event is None:
                 raise RuntimeError("Quartz did not create an event")
-            quartz.CGEventPost(quartz.kCGHIDEventTap, event)
+            if self.event_poster is None:
+                quartz.CGEventPost(quartz.kCGHIDEventTap, event)
+            else:
+                self.event_poster(event_type, position, quartz, event)
+            if self.log_events:
+                self.event_logger.record(event_type, position)
         except Exception as exc:
             self.error_reporter.report_once("event posting", exc)
             raise
@@ -320,6 +417,11 @@ class CursorOutput:
         with self._lock:
             return self._actual
 
+    @property
+    def target_position(self) -> tuple[float, float]:
+        with self._lock:
+            return self._target
+
     def set_target(self, position: tuple[float, float]) -> None:
         with self._lock:
             self._target = position
@@ -332,11 +434,16 @@ class CursorOutput:
         with self._lock:
             self._dragging = dragging
 
-    def start(self) -> None:
+    @property
+    def running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def start(self) -> bool:
         if not self.controller.is_live or self._thread is not None:
-            return
+            return False
         self._thread = Thread(target=self._run, name="saigai-cursor-output", daemon=True)
         self._thread.start()
+        return self.running
 
     def stop(self) -> None:
         self._stop.set()

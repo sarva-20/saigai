@@ -106,10 +106,12 @@ def clamp_pointer(
     position: Tuple[float, float],
     screen_width: float,
     screen_height: float,
+    screen_origin: Tuple[float, float] = (0.0, 0.0),
 ) -> Tuple[float, float]:
+    origin_x, origin_y = screen_origin
     return (
-        max(0.0, min(screen_width - 1.0, position[0])),
-        max(0.0, min(screen_height - 1.0, position[1])),
+        max(origin_x, min(origin_x + screen_width - 1.0, position[0])),
+        max(origin_y, min(origin_y + screen_height - 1.0, position[1])),
     )
 
 
@@ -657,29 +659,39 @@ def draw_debug_overlay(
         )
 
 
-def run_scroll_selftest() -> None:
-    controller = Controller(live=resolve_live_mode(True))
+def run_scroll_selftest(log_events: bool = False) -> None:
+    controller = Controller(
+        live=resolve_live_mode(True),
+        log_events=log_events,
+    )
     if not controller.is_live:
         return
-    screen_width, screen_height = controller.screen_size()
+    origin_x, origin_y, screen_width, screen_height = controller.screen_bounds()
     print("Posting scroll self-test events: down/up every 0.5 seconds")
     started = time.monotonic()
     direction = 1
     while time.monotonic() - started < 5.0:
-        controller.scroll(direction * 120, screen_width / 2, screen_height / 2)
+        controller.scroll(
+            direction * 120,
+            origin_x + screen_width / 2,
+            origin_y + screen_height / 2,
+        )
         print("scroll", "down" if direction > 0 else "up")
         time.sleep(0.5)
         direction *= -1
 
 
-def run_move_selftest() -> None:
-    controller = Controller(live=resolve_live_mode(True))
+def run_move_selftest(log_events: bool = False) -> None:
+    controller = Controller(
+        live=resolve_live_mode(True),
+        log_events=log_events,
+    )
     if not controller.is_live:
         return
-    screen_width, screen_height = controller.screen_size()
-    start_x = screen_width * 0.1
-    end_x = screen_width * 0.9
-    y = screen_height / 2
+    origin_x, origin_y, screen_width, screen_height = controller.screen_bounds()
+    start_x = origin_x + screen_width * 0.1
+    end_x = origin_x + screen_width * 0.9
+    y = origin_y + screen_height / 2
     print("Moving the real cursor across the screen for about 1.2 seconds.")
     for index in range(120):
         x = start_x + (end_x - start_x) * index / 119
@@ -693,6 +705,11 @@ def parse_args() -> argparse.Namespace:
         "--live",
         action="store_true",
         help="enable OS cursor and scroll control",
+    )
+    parser.add_argument(
+        "--log-events",
+        action="store_true",
+        help="log the first 30 Quartz events, then report event rate once per second",
     )
     parser.add_argument(
         "--calibrate",
@@ -720,12 +737,15 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     if args.selftest_scroll:
-        run_scroll_selftest()
+        run_scroll_selftest(args.log_events)
         return
     if args.selftest_move:
-        run_move_selftest()
+        run_move_selftest(args.log_events)
         return
-    controller = Controller(live=resolve_live_mode(args.live))
+    controller = Controller(
+        live=resolve_live_mode(args.live),
+        log_events=args.log_events,
+    )
     avfoundation = getattr(cv2, "CAP_AVFOUNDATION", None)
     camera = (
         cv2.VideoCapture(0, avfoundation)
@@ -748,7 +768,9 @@ def main() -> None:
         )
 
     tracker = HandTracker(GESTURE_THRESHOLDS.model_complexity)
-    screen_width, screen_height = controller.screen_size()
+    screen_origin_x, screen_origin_y, screen_width, screen_height = (
+        controller.screen_bounds()
+    )
     calibration_path = Path(__file__).resolve().parent / GESTURE_THRESHOLDS.calibration_file
     if args.calibrate:
         try:
@@ -831,7 +853,10 @@ def main() -> None:
     history = PointerHistory(GESTURE_THRESHOLDS.pointer_history_size)
     event_log = EventLog()
     freeze_until = 0.0
-    cursor_position = (screen_width / 2, screen_height / 2)
+    cursor_position = (
+        screen_origin_x + screen_width / 2,
+        screen_origin_y + screen_height / 2,
+    )
     press_position = cursor_position
     previous_anchor: Optional[Tuple[float, float, float]] = None
     previous_pointer_time: Optional[float] = None
@@ -841,7 +866,16 @@ def main() -> None:
         GESTURE_THRESHOLDS.output_rate_hz,
         GESTURE_THRESHOLDS.output_smoothing_time_constant,
     )
-    output.start()
+    output.set_enabled(False)
+    output_started = output.start()
+    print(
+        "Saigai startup: "
+        f"--live={args.live}, live_enabled={controller.is_live}, "
+        f"output_thread_started={output_started and output.running}, "
+        "main_display_bounds="
+        f"({screen_origin_x}, {screen_origin_y}, "
+        f"{screen_width}, {screen_height})"
+    )
     debug_overlay = False
     overlay_failed = False
     previous_time = time.perf_counter()
@@ -1042,6 +1076,7 @@ def main() -> None:
                             (cursor_position[0] + delta[0], cursor_position[1] + delta[1]),
                             screen_width,
                             screen_height,
+                            (screen_origin_x, screen_origin_y),
                         )
                 elif GESTURE_THRESHOLDS.pointer_mode == "absolute":
                     raw_position = map_pointer_to_screen(
@@ -1054,6 +1089,7 @@ def main() -> None:
                         active_region,
                         GESTURE_THRESHOLDS.invert_x,
                         GESTURE_THRESHOLDS.invert_y,
+                        (screen_origin_x, screen_origin_y),
                     )
                 else:
                     raise ValueError("pointer_mode must be 'absolute' or 'relative'")
@@ -1073,6 +1109,7 @@ def main() -> None:
                         active_region,
                         GESTURE_THRESHOLDS.invert_x,
                         GESTURE_THRESHOLDS.invert_y,
+                        (screen_origin_x, screen_origin_y),
                     )
                 pinch_active_now = interaction.mode is not None
                 pointer_pose = "PINCH" if pinch_active_now else active_pose
