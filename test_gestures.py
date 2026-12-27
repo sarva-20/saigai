@@ -9,6 +9,7 @@ from main import (
     LatestFrameCapture,
     displayed_pose,
     draw_debug_overlay,
+    draw_paused_banner,
     draw_status_overlay,
 )
 from gestures import (
@@ -85,6 +86,68 @@ class GestureTests(unittest.TestCase):
 
         self.assertEqual(len(positions), 2)
         self.assertGreaterEqual(positions[1][1] - positions[0][1], 24)
+
+    def test_paused_banner_and_resuming_bar_are_independent_of_pose_label(self) -> None:
+        frame = np.zeros((480, 640, 3), dtype=np.uint8)
+        texts = []
+        rectangles = []
+        original_put_text = cv2.putText
+        original_rectangle = cv2.rectangle
+
+        def capture_text(image, text, origin, *args, **kwargs):
+            texts.append((text, origin))
+            return original_put_text(image, text, origin, *args, **kwargs)
+
+        def capture_rectangle(image, first, second, *args, **kwargs):
+            rectangles.append((first, second))
+            return original_rectangle(image, first, second, *args, **kwargs)
+
+        with (
+            patch("main.cv2.putText", side_effect=capture_text),
+            patch("main.cv2.rectangle", side_effect=capture_rectangle),
+        ):
+            draw_status_overlay(
+                frame,
+                "FIST",
+                "NONE",
+                "PINCHING",
+                True,
+                True,
+                0.5,
+                "holding",
+            )
+            draw_paused_banner(frame)
+
+        self.assertIn("PAUSED", [text for text, _ in texts])
+        self.assertIn("RESUMING", [text for text, _ in texts])
+        self.assertIn(((0, 0), (639, 44)), rectangles)
+
+    def test_debug_overlay_displays_clutch_state(self) -> None:
+        frame = np.zeros((480, 640, 3), dtype=np.uint8)
+        texts = []
+        original_put_text = cv2.putText
+
+        def capture_text(image, text, origin, *args, **kwargs):
+            texts.append(text)
+            return original_put_text(image, text, origin, *args, **kwargs)
+
+        with patch("main.cv2.putText", side_effect=capture_text):
+            draw_debug_overlay(
+                frame,
+                None,
+                (100.0, 100.0),
+                640.0,
+                480.0,
+                None,
+                0.45,
+                0.60,
+                30.0,
+                10.0,
+                120.0,
+                clutch_state="waiting for release",
+            )
+
+        self.assertIn("clutch: waiting for release", texts)
 
     def test_latest_capture_keeps_only_the_newest_frame(self) -> None:
         capture = LatestFrameCapture(None)
@@ -723,11 +786,12 @@ class GestureTests(unittest.TestCase):
         self.assertEqual(state.mode, "SCROLL")
 
     def test_clutch_toggle_timing(self) -> None:
-        state = ModeStateMachine(clutch_hold_ms=700)
+        state = ModeStateMachine(clutch_hold_ms=700, clutch_rearm_ms=300)
         state.update_pose("FIST", 0.0)
         short_hold = state.update_pose("FIST", 0.300)
         self.assertFalse(short_hold.clutch_toggled)
         self.assertAlmostEqual(short_hold.clutch_progress, 300 / 700)
+        self.assertEqual(state.clutch_state, "holding")
         state.update_pose("FIST", 0.699)
         self.assertFalse(state.paused)
         toggled = state.update_pose("FIST", 0.700)
@@ -736,9 +800,57 @@ class GestureTests(unittest.TestCase):
         held = state.update_pose("FIST", 0.900)
         self.assertFalse(held.clutch_toggled)
         self.assertEqual(held.clutch_progress, 1.0)
-        state.update_pose("POINT", 1.0)
-        resumed = state.update_pose("FIST", 1.1)
-        resumed = state.update_pose("FIST", 1.800)
+        self.assertEqual(state.clutch_state, "fired")
+        self.assertFalse(state.update_pose("FIST", 1.8).clutch_toggled)
+        state.update_pose("POINT", 2.0)
+        self.assertEqual(state.clutch_state, "waiting for release")
+        state.update_pose("POINT", 2.299)
+        self.assertEqual(state.clutch_state, "waiting for release")
+        state.update_pose("POINT", 2.3)
+        self.assertEqual(state.clutch_state, "armed")
+        state.update_pose("FIST", 2.31)
+        resumed = state.update_pose("FIST", 3.011)
+        self.assertTrue(resumed.clutch_toggled)
+        self.assertFalse(state.paused)
+
+    def test_clutch_short_fist_does_not_toggle_or_require_rearm(self) -> None:
+        state = ModeStateMachine(clutch_hold_ms=700, clutch_rearm_ms=300)
+        state.update_pose("FIST", 1.0)
+        released = state.update_pose("POINT", 1.3)
+
+        self.assertFalse(released.clutch_toggled)
+        self.assertFalse(state.paused)
+        self.assertEqual(state.clutch_state, "armed")
+
+    def test_fist_hold_fires_exactly_once_until_release_and_rearm(self) -> None:
+        state = ModeStateMachine(clutch_hold_ms=700, clutch_rearm_ms=300)
+        toggles = []
+        for timestamp in (0.0, 0.7, 1.0, 2.0, 5.0):
+            event = state.update_pose("FIST", timestamp)
+            if event.clutch_toggled:
+                toggles.append(timestamp)
+
+        self.assertEqual(toggles, [0.7])
+        self.assertTrue(state.paused)
+        self.assertEqual(state.clutch_state, "fired")
+
+    def test_pause_then_resume_requires_full_release_window(self) -> None:
+        state = ModeStateMachine(clutch_hold_ms=700, clutch_rearm_ms=300)
+        state.update_pose("FIST", 0.0)
+        self.assertTrue(state.update_pose("FIST", 0.7).clutch_toggled)
+        state.update_pose("POINT", 0.8)
+        self.assertEqual(state.clutch_state, "waiting for release")
+
+        early_fist = state.update_pose("FIST", 1.0)
+        self.assertFalse(early_fist.clutch_toggled)
+        self.assertTrue(state.paused)
+        self.assertEqual(state.clutch_state, "fired")
+
+        state.update_pose("POINT", 1.1)
+        state.update_pose("POINT", 1.4)
+        self.assertEqual(state.clutch_state, "armed")
+        state.update_pose("FIST", 1.5)
+        resumed = state.update_pose("FIST", 2.2)
         self.assertTrue(resumed.clutch_toggled)
         self.assertFalse(state.paused)
 

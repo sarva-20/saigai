@@ -9,6 +9,7 @@ import numpy as np
 
 import main
 from controller import Controller
+from gestures import classify_hand_pose
 
 
 def point_hand(shift_x: float = 0.0, pinch: bool = False) -> list[list[float]]:
@@ -41,6 +42,23 @@ def scroll_hand(offset_y: float = 0.0) -> list[list[float]]:
     hand[6] = [0.37, 0.42 + offset_y, 0.0]
     hand[12] = [0.53, 0.20 + offset_y, 0.0]
     hand[10] = [0.51, 0.42 + offset_y, 0.0]
+    return hand
+
+
+def open_hand() -> list[list[float]]:
+    hand = point_hand()
+    for pip, tip in ((10, 12), (14, 16), (18, 20)):
+        hand[pip] = [hand[pip][0], 0.42, 0.0]
+        hand[tip] = [hand[tip][0], 0.20, 0.0]
+    hand[4] = [0.08, 0.35, 0.0]
+    return hand
+
+
+def fist_hand() -> list[list[float]]:
+    hand = point_hand()
+    for tip in (8, 12, 16, 20):
+        hand[tip] = [0.50, 0.53, 0.0]
+    hand[4] = [0.52, 0.53, 0.0]
     return hand
 
 
@@ -89,12 +107,16 @@ class FakeTracker:
 
 
 class LivePipelineIntegrationTests(unittest.TestCase):
-    def test_point_motion_pinch_click_and_scroll_post_screen_events(self) -> None:
+    def test_main_loop_smoke_open_pinch_scroll_and_fist(self) -> None:
+        self.assertEqual(classify_hand_pose(open_hand()), "OPEN")
+        self.assertEqual(classify_hand_pose(fist_hand()), "FIST")
         frames: list[list[list[float]]] = []
+        frames.extend(open_hand() for _ in range(4))
         frames.extend(point_hand(shift_x=index * 0.025) for index in range(7))
         frames.extend(point_hand(shift_x=0.15, pinch=True) for _ in range(5))
         frames.extend(point_hand(shift_x=0.15) for _ in range(8))
         frames.extend(scroll_hand(index * 0.008) for index in range(18))
+        frames.extend(fist_hand() for _ in range(5))
         fake_capture = FakeCapture(frames)
         tracker = FakeTracker(frames)
         posted: list[tuple[str, tuple[float, float] | None]] = []
