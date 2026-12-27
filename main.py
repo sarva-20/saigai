@@ -37,6 +37,7 @@ from gestures import (
     relative_pointer_delta,
     pinch_input_allowed,
 )
+from recording import print_replay_timeline, replay_landmark_file, write_landmark_frame
 from tracker import HandTracker, draw_landmarks
 
 
@@ -785,11 +786,31 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="calibrate left and right pinch thresholds",
     )
+    parser.add_argument(
+        "--record-landmarks",
+        type=Path,
+        metavar="FILE",
+        help="save timestamped hand landmarks and gesture diagnostics as JSONL",
+    )
+    parser.add_argument(
+        "--replay",
+        type=Path,
+        metavar="FILE",
+        help="replay a landmark JSONL recording offline without camera or OS events",
+    )
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
+    replay_path = getattr(args, "replay", None)
+    recording_path = getattr(args, "record_landmarks", None)
+    if replay_path is not None and recording_path is not None:
+        raise SystemExit("--replay and --record-landmarks cannot be used together")
+    if replay_path is not None:
+        events, counts = replay_landmark_file(replay_path)
+        print_replay_timeline(events, counts)
+        return
     if args.selftest_scroll:
         run_scroll_selftest(args.log_events)
         return
@@ -842,6 +863,11 @@ def main() -> None:
             tracker.close()
             cv2.destroyAllWindows()
         return
+    recording_stream = (
+        recording_path.open("w", encoding="utf-8")
+        if recording_path is not None
+        else None
+    )
     capture = LatestFrameCapture(camera)
     active_region = load_calibration(calibration_path)
     pinch_calibration = load_pinch_calibration(calibration_path)
@@ -1271,6 +1297,27 @@ def main() -> None:
                 mode_to_display = mode_state.mode
                 interaction_to_display = interaction.state
 
+            if recording_stream is not None:
+                recorded_states = {
+                    "pose": pose_to_display,
+                    "mode": mode_to_display,
+                    "pinch_ratio": pinch_ratio if hands else None,
+                    "press_threshold": interaction.left_press,
+                    "release_threshold": interaction.left_release,
+                    "right_pinch_ratio": right_ratio if hands else None,
+                    "right_press_threshold": interaction.right_press,
+                    "right_release_threshold": interaction.right_release,
+                    "fist_ratios": fist_ratios,
+                    "clutch_state": mode_state.clutch_state,
+                    "blocked_reason": pinch_rejection,
+                }
+                write_landmark_frame(
+                    recording_stream,
+                    timestamp_ms / 1000.0,
+                    hands[0] if hands else None,
+                    recorded_states,
+                )
+
             frame_timestamp = timestamp_ms / 1000.0
             while pinch_history and frame_timestamp - pinch_history[0][0] > 3.0:
                 pinch_history.popleft()
@@ -1363,6 +1410,8 @@ def main() -> None:
         camera.release()
         tracker.close()
         output.stop()
+        if recording_stream is not None:
+            recording_stream.close()
         cv2.destroyAllWindows()
 
 
