@@ -60,6 +60,7 @@ class GestureThresholds:
     pose_exit_ms: float = 100.0
     double_click_ms: float = 400.0
     clutch_hold_ms: float = 700.0
+    clutch_rearm_ms: float = 300.0
 
 
 GESTURE_THRESHOLDS = GestureThresholds()

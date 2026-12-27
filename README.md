@@ -87,5 +87,8 @@ Cursor movement is limited by `pointer_poses` (default `POINT` and `PINCH`);
 `OPEN` remains available for a future gesture.
 FIST is detected from all four fingertip-to-palm ratios (`fist_tip_palm_ratio`,
 default 0.8), suppresses/cancels pinches, and toggles pause after
-`clutch_hold_ms`. Pinch presses are ignored for `fist_guard_ms` after leaving a
-fist. The debug overlay shows the four ratios and the clutch hold progress.
+`clutch_hold_ms`. Each fist hold toggles at most once; another toggle requires
+a non-fist pose held for `clutch_rearm_ms` (default 300 ms). While paused, a
+high-contrast banner stays visible, and a sustained fist shows the RESUMING
+progress bar. The debug overlay shows the clutch state and the four fist ratios.
+Pinch presses are ignored for `fist_guard_ms` after leaving a fist.

@@ -345,49 +345,36 @@ class ModeStateMachine:
         self,
         clutch_hold_ms: float = 700.0,
         double_click_ms: float = 400.0,
+        clutch_rearm_ms: float = 300.0,
     ) -> None:
+        if clutch_hold_ms <= 0 or clutch_rearm_ms < 0:
+            raise ValueError("clutch hold must be positive and rearm non-negative")
         self.clutch_hold_ms = clutch_hold_ms
         self.double_click_ms = double_click_ms
+        self.clutch_rearm_seconds = clutch_rearm_ms / 1000.0
         self.mode = "NONE"
         self.paused = False
         self.dragging = False
         self._fist_start: Optional[float] = None
-        self._fist_toggle_done = False
+        self.clutch_state = "armed"
+        self._clutch_release_since: Optional[float] = None
         self._last_left_click: Optional[float] = None
         self._double_ready = False
 
     def update_pose(self, pose: Optional[str], timestamp: float) -> ModeEvent:
-        if pose == "FIST":
-            if self._fist_start is None:
-                self._fist_start = timestamp
-                self._fist_toggle_done = False
-            elif (
-                not self._fist_toggle_done
-                and (timestamp - self._fist_start) * 1000 >= self.clutch_hold_ms
-            ):
-                self._fist_toggle_done = True
-                self.paused = not self.paused
-                if self.dragging:
-                    self.dragging = False
-                    return ModeEvent(
-                        mode="NONE",
-                        pose=pose,
-                        paused=self.paused,
-                        drag_ended=True,
-                        clutch_toggled=True,
-                        clutch_progress=1.0,
-                    )
-                self.mode = "NONE"
-                return ModeEvent(
-                    mode="NONE",
-                    pose=pose,
-                    paused=self.paused,
-                    clutch_toggled=True,
-                    clutch_progress=1.0,
-                )
-        else:
-            self._fist_start = None
-            self._fist_toggle_done = False
+        clutch_toggled = self._update_clutch(pose, timestamp)
+        if clutch_toggled:
+            drag_ended = self.dragging
+            self.dragging = False
+            self.mode = "NONE"
+            return ModeEvent(
+                mode="NONE",
+                pose=pose or "NO HAND",
+                paused=self.paused,
+                drag_ended=drag_ended,
+                clutch_toggled=True,
+                clutch_progress=1.0,
+            )
 
         if self.paused:
             return ModeEvent(
@@ -438,14 +425,67 @@ class ModeStateMachine:
         )
 
     def clutch_progress(self, timestamp: float) -> float:
-        if self._fist_start is None:
-            return 0.0
-        if self._fist_toggle_done:
+        if self.clutch_state == "fired":
             return 1.0
+        if self.clutch_state != "holding" or self._fist_start is None:
+            return 0.0
         return min(
             max((timestamp - self._fist_start) * 1000.0 / self.clutch_hold_ms, 0.0),
             1.0,
         )
+
+    def _update_clutch(self, pose: Optional[str], timestamp: float) -> bool:
+        if pose is None or pose == "NO HAND":
+            if self.clutch_state == "holding":
+                self._fist_start = None
+                self.clutch_state = "armed"
+            elif self.clutch_state == "waiting for release":
+                self._clutch_release_since = None
+            return False
+
+        if pose == "FIST":
+            if self.clutch_state == "waiting for release":
+                released_long_enough = (
+                    self._clutch_release_since is not None
+                    and timestamp - self._clutch_release_since
+                    + 1e-9
+                    >= self.clutch_rearm_seconds
+                )
+                if not released_long_enough:
+                    self._clutch_release_since = None
+                    self.clutch_state = "fired"
+                    return False
+                self._clutch_release_since = None
+                self.clutch_state = "armed"
+            if self.clutch_state == "fired":
+                return False
+            if self._fist_start is None:
+                self._fist_start = timestamp
+                self.clutch_state = "holding"
+                return False
+            if (timestamp - self._fist_start) * 1000.0 >= self.clutch_hold_ms:
+                self.paused = not self.paused
+                self.clutch_state = "fired"
+                return True
+            return False
+
+        if self.clutch_state == "holding":
+            self._fist_start = None
+            self.clutch_state = "armed"
+        elif self.clutch_state == "fired":
+            self._fist_start = None
+            self._clutch_release_since = timestamp
+            self.clutch_state = "waiting for release"
+        elif self.clutch_state == "waiting for release":
+            if self._clutch_release_since is None:
+                self._clutch_release_since = timestamp
+            elif (
+                timestamp - self._clutch_release_since + 1e-9
+                >= self.clutch_rearm_seconds
+            ):
+                self._clutch_release_since = None
+                self.clutch_state = "armed"
+        return False
 
     def left_click(self, timestamp: float) -> int:
         if self._last_left_click is None:
@@ -461,11 +501,16 @@ class ModeStateMachine:
         self._double_ready = True
         return 1
 
-    def hand_lost(self) -> ModeEvent:
+    def hand_lost(self, timestamp: Optional[float] = None) -> ModeEvent:
+        if timestamp is None:
+            if self.clutch_state == "holding":
+                self._fist_start = None
+                self.clutch_state = "armed"
+        else:
+            self._update_clutch(None, timestamp)
         was_dragging = self.dragging
         self.dragging = False
         self.mode = "NONE"
-        self._fist_start = None
         return ModeEvent(
             mode="NONE",
             pose="NO HAND",
@@ -651,11 +696,13 @@ class InteractionEvent:
     left_pressed: bool = False
     right_pressed: bool = False
     left_released: bool = False
+    right_released: bool = False
     left_clicked: bool = False
     drag_started: bool = False
     drag_ended: bool = False
     right_clicked: bool = False
     cancelled: bool = False
+    held_ms: Optional[float] = None
 
 
 class HandInteractionStateMachine:
@@ -695,9 +742,15 @@ class HandInteractionStateMachine:
         self._pinch_blocked_until = float("-inf")
         self.press_releases: deque[tuple[float, float]] = deque(maxlen=16)
 
-    def reset(self) -> InteractionEvent:
+    def reset(self, timestamp: Optional[float] = None) -> InteractionEvent:
         was_dragging = self.mode == "left" and self.state == "DRAGGING"
         was_left = self.mode == "left"
+        was_right = self.mode == "right"
+        held_ms = (
+            self._record_release(timestamp if timestamp is not None else self._press_time)
+            if was_left or was_right
+            else None
+        )
         self.mode = None
         self._press_time = None
         self._click_flash_end = None
@@ -706,11 +759,14 @@ class HandInteractionStateMachine:
         return InteractionEvent(
             state="NO HAND",
             left_released=was_left,
+            right_released=was_right,
             drag_ended=was_dragging,
+            held_ms=held_ms,
         )
 
     def cancel_for_fist(self, timestamp: float) -> InteractionEvent:
         was_active = self.mode is not None
+        held_ms = self._record_release(timestamp) if was_active else None
         self.mode = None
         self._press_time = None
         self._click_flash_end = None
@@ -720,7 +776,11 @@ class HandInteractionStateMachine:
             timestamp + self.fist_guard_seconds,
         )
         self.state = "READY"
-        return InteractionEvent(state="READY", cancelled=was_active)
+        return InteractionEvent(
+            state="READY",
+            cancelled=was_active,
+            held_ms=held_ms,
+        )
 
     def update(
         self,
@@ -786,17 +846,21 @@ class HandInteractionStateMachine:
             if left_ratio >= self.left_release:
                 held_ms = elapsed_ms
                 if held_ms < self.min_pinch_ms:
+                    self._record_release(timestamp)
                     self.mode = None
                     self._press_time = None
                     self.state = "READY"
-                    self.press_releases.append((held_ms, 0.0))
-                    return InteractionEvent(state="READY", left_released=True)
+                    return InteractionEvent(
+                        state="READY",
+                        left_released=True,
+                        held_ms=held_ms,
+                    )
                 quick_click = held_ms < self.click_max_duration * 1000.0
                 was_dragging = False
+                self._record_release(timestamp)
                 self.mode = None
                 self._press_time = None
                 self.state = "CLICK" if quick_click else "READY"
-                self.press_releases.append((held_ms, 0.0))
                 if quick_click:
                     self._click_flash_end = timestamp + self.click_flash_ms / 1000.0
                 return InteractionEvent(
@@ -804,17 +868,22 @@ class HandInteractionStateMachine:
                     left_released=True,
                     left_clicked=quick_click,
                     drag_ended=was_dragging,
+                    held_ms=held_ms,
                 )
             self.state = "PINCHING"
             return InteractionEvent(state="PINCHING")
         if right_ratio >= self.right_release:
             held_ms = elapsed_ms
+            self._record_release(timestamp)
             if held_ms < self.min_pinch_ms:
                 self.mode = None
                 self._press_time = None
                 self.state = "READY"
-                self.press_releases.append((held_ms, 0.0))
-                return InteractionEvent(state="READY", left_released=True)
+                return InteractionEvent(
+                    state="READY",
+                    right_released=True,
+                    held_ms=held_ms,
+                )
             quick_click = held_ms <= self.click_max_duration * 1000.0
             self.mode = None
             self._press_time = None
@@ -823,11 +892,21 @@ class HandInteractionStateMachine:
                 self._click_flash_end = timestamp + self.click_flash_ms / 1000.0
             return InteractionEvent(
                 state=self.state,
-                left_released=True,
+                right_released=True,
                 right_clicked=quick_click,
+                held_ms=held_ms,
             )
         self.state = "PINCHING"
         return InteractionEvent(state="PINCHING")
+
+    def _record_release(self, timestamp: Optional[float]) -> Optional[float]:
+        if self._press_time is None:
+            return None
+        held_ms = max(0.0, (timestamp - self._press_time) * 1000.0) if timestamp is not None else 0.0
+        self.press_releases.append(
+            (held_ms, timestamp if timestamp is not None else 0.0)
+        )
+        return held_ms
 
     def _update_open_gates(
         self,

@@ -119,6 +119,24 @@ def displayed_pose(pose: Optional[str], pinch_active: bool) -> str:
     return "PINCH" if pinch_active else pose or "UNKNOWN"
 
 
+def format_pinch_rejection(
+    interaction_event: InteractionEvent,
+    min_pinch_ms: float,
+) -> str:
+    if interaction_event.cancelled:
+        return "blocked: FIST"
+    if interaction_event.state == "PINCHING":
+        return "pinch active"
+    if interaction_event.left_released and not interaction_event.left_clicked:
+        held_ms = interaction_event.held_ms
+        if held_ms is None:
+            return "release without press timing"
+        if held_ms < min_pinch_ms:
+            return f"too short: {held_ms:.0f} ms"
+        return "window exceeded"
+    return "none"
+
+
 def draw_status_overlay(
     frame: np.ndarray,
     pose: str,
@@ -127,6 +145,7 @@ def draw_status_overlay(
     paused: bool,
     has_hand: bool,
     clutch_progress: float = 0.0,
+    clutch_state: str = "armed",
 ) -> None:
     lines = [
         f"POSE: {pose if has_hand else 'NO HAND'}",
@@ -137,7 +156,7 @@ def draw_status_overlay(
     scale = 0.6
     line_height = 24
     box_height = line_height * len(lines) + 10
-    x1, y1 = 8, 34
+    x1, y1 = 8, 52 if paused else 34
     x2, y2 = min(width - 1, 430), min(height - 1, y1 + box_height)
     if x2 <= x1 or y2 <= y1:
         return
@@ -156,7 +175,7 @@ def draw_status_overlay(
         )
     bar_left, bar_top = x1 + 8, y2 + 5
     bar_right, bar_bottom = min(width - 1, x2 - 8), min(height - 1, y2 + 15)
-    if clutch_progress > 0 and bar_right > bar_left and bar_bottom > bar_top:
+    if clutch_state == "holding" and bar_right > bar_left and bar_bottom > bar_top:
         cv2.rectangle(
             frame,
             (bar_left, bar_top),
@@ -175,16 +194,42 @@ def draw_status_overlay(
             )
         cv2.putText(
             frame,
-            f"CLUTCH {clutch_progress * 100:.0f}%",
+            (
+                "RESUMING"
+                if paused
+                else f"PAUSING {clutch_progress * 100:.0f}%"
+            ),
             (bar_left, min(height - 1, bar_bottom + 18)),
             font,
-            0.45,
+            0.55,
             (255, 255, 255),
-            1,
+            2,
         )
 
+def draw_paused_banner(frame: np.ndarray) -> None:
+    height, width = frame.shape[:2]
+    if width <= 0 or height <= 0:
+        return
+    banner_bottom = min(height - 1, 44)
+    cv2.rectangle(
+        frame,
+        (0, 0),
+        (width - 1, banner_bottom),
+        (0, 0, 190),
+        -1,
+    )
+    cv2.putText(
+        frame,
+        "PAUSED",
+        (18, max(0, min(banner_bottom - 6, 34))),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.95,
+        (255, 255, 255),
+        2,
+    )
 
-def draw_live_badge(frame: np.ndarray, live: bool) -> None:
+
+def draw_live_badge(frame: np.ndarray, live: bool, top: int = 10) -> None:
     label = "LIVE" if live else "DRY RUN"
     color = (0, 150, 0) if live else (90, 90, 90)
     height, width = frame.shape[:2]
@@ -199,7 +244,6 @@ def draw_live_badge(frame: np.ndarray, live: bool) -> None:
     )
     right = width - 12
     left = max(0, right - text_width - 20)
-    top = 10
     bottom = min(height - 1, top + text_height + baseline + 10)
     overlay = frame.copy()
     cv2.rectangle(overlay, (left, top), (right, bottom), color, -1)
@@ -430,6 +474,7 @@ def draw_debug_overlay(
     fist_ratios=None,
     event_counters=None,
     actual_output_hz: float = 0.0,
+    clutch_state: str = "armed",
 ) -> None:
     height, width = frame.shape[:2]
 
@@ -545,6 +590,15 @@ def draw_debug_overlay(
         "scrolls": 0,
         "drags": 0,
     }
+    cv2.putText(
+        frame,
+        f"clutch: {clutch_state}",
+        (10, 402),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.5,
+        (255, 255, 255),
+        1,
+    )
     cv2.putText(
         frame,
         (
@@ -837,6 +891,7 @@ def main() -> None:
     mode_state = ModeStateMachine(
         GESTURE_THRESHOLDS.clutch_hold_ms,
         GESTURE_THRESHOLDS.double_click_ms,
+        GESTURE_THRESHOLDS.clutch_rearm_ms,
     )
     scroll = ScrollStateMachine(
         sensitivity=GESTURE_THRESHOLDS.scroll_sensitivity,
@@ -1012,31 +1067,28 @@ def main() -> None:
                         left_enabled=index_not_tucked,
                     )
                 else:
-                    interaction.reset()
+                    interaction.reset(timestamp_seconds)
                     interaction_event = InteractionEvent(state="READY")
+                pinch_rejection = format_pinch_rejection(
+                    interaction_event,
+                    GESTURE_THRESHOLDS.min_pinch_ms,
+                )
                 if interaction_event.cancelled:
-                    pinch_rejection = "blocked: FIST"
                     pinch_press_timestamp = None
-                elif not pinch_allowed and (
+                elif pinch_rejection == "none" and not pinch_allowed and (
                     pinch_ratio <= interaction.left_press
                     or right_ratio <= interaction.right_press
                 ):
                     pinch_rejection = f"blocked: pose={active_pose or 'UNKNOWN'}"
-                elif interaction_event.state == "PINCHING":
-                    pinch_rejection = "pinch active"
-                elif interaction_event.left_released and not interaction_event.left_clicked:
-                    held_ms = interaction.press_releases[-1][0]
-                    pinch_rejection = (
-                        f"too short: {held_ms:.0f} ms"
-                        if held_ms < GESTURE_THRESHOLDS.min_pinch_ms
-                        else "window exceeded"
-                    )
                 if interaction_event.left_pressed or interaction_event.right_pressed:
                     pinch_press_timestamp = timestamp_seconds
                     pinch_events.append(
                         (timestamp_seconds, "PRESS", 0.0)
                     )
-                if interaction_event.left_released or interaction_event.right_clicked:
+                if (
+                    interaction_event.left_released
+                    or interaction_event.right_released
+                ):
                     duration = (
                         (timestamp_seconds - pinch_press_timestamp) * 1000.0
                         if pinch_press_timestamp is not None
@@ -1204,8 +1256,8 @@ def main() -> None:
                 previous_pointer_time = None
                 pose_debounce.reset()
                 point_pose_lock.reset()
-                interaction_event = interaction.reset()
-                mode_event = mode_state.hand_lost()
+                interaction_event = interaction.reset(timestamp_ms / 1000.0)
+                mode_event = mode_state.hand_lost(timestamp_ms / 1000.0)
                 if mode_event.drag_ended:
                     output.set_dragging(False)
                     controller.mouse_up(*cursor_position)
@@ -1230,8 +1282,13 @@ def main() -> None:
                 mode_state.paused,
                 bool(hands),
                 mode_event.clutch_progress,
+                mode_state.clutch_state,
             )
-            draw_live_badge(frame, controller.is_live)
+            draw_live_badge(
+                frame,
+                controller.is_live,
+                top=52 if mode_state.paused else 10,
+            )
             drawing_ms = (time.perf_counter() - drawing_started) * 1000.0
 
             current_time = time.perf_counter()
@@ -1280,6 +1337,7 @@ def main() -> None:
                         fist_ratios,
                         controller.event_counters.snapshot(),
                         output.actual_hz,
+                        mode_state.clutch_state,
                     )
                 except Exception as exc:
                     print(
@@ -1289,6 +1347,8 @@ def main() -> None:
                     debug_overlay = False
                     overlay_failed = True
 
+            if mode_state.paused:
+                draw_paused_banner(frame)
             event_log.draw(frame)
             cv2.imshow("saigai", frame)
             key = cv2.waitKey(1) & 0xFF
