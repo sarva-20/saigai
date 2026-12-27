@@ -58,6 +58,19 @@ pinch-ratio thresholds and history, finger extension booleans/ratios, stage
 timings, FPS, and capture age. A capture thread continuously replaces stale
 frames with the latest frame and requests 30 FPS through AVFoundation when
 available.
+
+Record privacy-preserving landmarks and gesture diagnostics as JSONL (no camera
+images are saved):
+
+```bash
+python main.py --record-landmarks session.jsonl
+python main.py --replay session.jsonl
+```
+
+Replay runs the gesture state machines offline using the recorded timestamps,
+without opening a camera or sending OS events. It prints a timestamped timeline
+of pose changes, clicks, pause/resume toggles, and blocked pinches, followed by
+a summary count.
 Inference runs on a configurable 640x360 copy of the camera frame; the full-size
 frame remains the preview. Adjust inference dimensions and `model_complexity`
 in `config.py` for the installed MediaPipe API. The Tasks API uses its bundled
