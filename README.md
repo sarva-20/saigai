@@ -1,10 +1,12 @@
-# saigai
+# Saigai
 
-A macOS hand-gesture controller for Apple Silicon.
+Saigai is a macOS hand-gesture controller for Apple Silicon. It uses a webcam
+preview and MediaPipe hand landmarks to move and click the pointer, scroll, and
+perform three-finger drags.
 
-## Setup
+## Setup and run
 
-Requires Python 3.11 or 3.12.
+Use Python 3.11 or 3.12:
 
 ```bash
 python3.12 -m venv .venv
@@ -14,81 +16,61 @@ python -m pip install -r requirements.txt
 python main.py
 ```
 
-If macOS reports that the camera is not authorized, open **System Settings >
-Privacy & Security > Camera** and enable access for the app running the terminal
-(for example, Terminal or Visual Studio Code). Fully quit and reopen that app,
-then run `python main.py` again. Close apps that may already be using the camera.
+The default is preview-only: Saigai shows the intended pointer movement but
+sends no operating-system events. After checking the preview, pass `--live` to
+enable Quartz input events. If Accessibility permission is missing, Saigai
+identifies the likely host app and stays in preview mode. Grant permission in
+**System Settings > Privacy & Security > Accessibility**, then restart the host
+app.
 
-The viewer does not control the cursor by default. Reserved live control can be
-enabled later with `python main.py --live`.
+If the camera is unavailable, enable it for the host app in
+**System Settings > Privacy & Security > Camera**. Fully quit and reopen the
+host app after changing permissions, and close other apps using the camera.
 
-Without `--live`, saigai draws a preview dot where the cursor would move. Pass
-`--live` only after verifying the preview, since it enables real Quartz cursor
-movement. A quick thumb-index pinch performs a left click; a thumb-middle
-pinch performs a right click. Pinch is click-only. Three-finger drag is
-available in `THREE` pose, and OS events are only sent with `--live`.
-Pinches work independently of the other fingers except during SCROLL, THREE
-drag, pause, or hand loss. Each pinch must be preceded by an open ratio held
-for `pinch_open_ms` before it can register.
-Live mode checks macOS Accessibility permission at startup. If it is missing,
-Saigai names the likely host app and continues in preview-only mode. The preview
-shows `LIVE` or `DRY RUN`; press `d` for sent-event counters and the cursor
-output thread's measured rate. Run `python main.py --selftest-move` to sweep the
-real cursor across the screen without opening the camera; this command still
-requires Accessibility permission.
+## Gestures
 
-With two fingers extended and the ring and pinky curled, vertical movement
-scrolls instead of moving the cursor. Scroll events are also live-only.
+- **POINT:** move the cursor. Thumb-index pinches click; thumb-middle pinches
+  right-click. Two quick left clicks can register as a double-click.
+- **SCROLL:** with index and middle fingers extended, move vertically to scroll.
+- **THREE:** drag using the three-fingertip centroid.
+- **FIST:** hold to pause or resume. Release the fist for the configured
+  re-arm interval before toggling again.
+- **FOUR** and **OPEN:** detected and displayed; no action is assigned yet.
 
-The pointer defaults to a palm anchor, which avoids the index fingertip moving
-when pinching. Set `pointer_anchor` to `fingertip` or `mcp` in `config.py` if
-needed. `pointer_mode` can be `absolute` or `relative`; relative mode uses the
-configured gain and speed acceleration.
+Pinches require a deliberate closing motion and are suppressed during scroll,
+three-finger drag, pause, or hand loss. A fist cancels an in-progress pinch.
+Cursor movement defaults to the palm anchor; adjust `pointer_anchor`,
+`pointer_mode`, and gesture thresholds in `config.py`.
 
-Live pointer coordinates are mapped and clamped in macOS screen points using
-`CGDisplayBounds(CGMainDisplayID())`. Saigai targets the main display only;
-secondary displays are not included in the gesture mapping. At startup, it logs
-the requested/effective live state, whether the output thread started, and the
-main display bounds. Pass `--log-events` with `--live` to print the first 30
-posted event types and coordinates, followed by an event-rate and last-position
-summary each second. The same option works with either self-test command.
+Live coordinates are mapped and clamped in macOS screen points. Saigai targets
+the main display only; secondary displays are not included.
 
-Press `d` in the preview window to toggle raw/actual pointer positions,
-pinch-ratio thresholds and history, finger extension booleans/ratios, stage
-timings, FPS, and capture age. A capture thread continuously replaces stale
-frames with the latest frame and requests 30 FPS through AVFoundation when
-available.
-Inference runs on a configurable 640x360 copy of the camera frame; the full-size
-frame remains the preview. Adjust inference dimensions and `model_complexity`
-in `config.py` for the installed MediaPipe API. The Tasks API uses its bundled
-model and does not expose a model-complexity setting.
+## Calibration and diagnostics
 
-Use `python main.py --calibrate` to sample the four screen corners. The saved
-`calibration.json` active region is loaded automatically and is ignored by Git.
-The live output worker runs at the configured 120 Hz rate; it is disabled
-without `--live`.
+```bash
+python main.py --calibrate
+python main.py --calibrate-pinch
+```
 
-Press `d` for pinch, finger-pose, scroll-delta, FPS, and latency diagnostics.
-The preview and debug overlay show `READY`, `PINCHING`, `CLICK`, `DRAGGING`,
-`NO HAND`, and the last event log.
+The first command calibrates the active screen region. Pinch calibration
+measures both left- and right-click thresholds. Results are saved to the local,
+Git-ignored `calibration.json` and loaded automatically.
 
-Run `python main.py --selftest-scroll` to post down/up Quartz scroll events
-every 0.5 seconds for approximately 5 seconds without opening the camera.
+Press `d` in the preview to show pointer, pinch, finger-pose, timing, FPS, and
+capture-age diagnostics. The preview also shows whether it is `LIVE` or `DRY RUN`.
+Inference uses a configurable downscaled frame while preserving the full-size
+preview; adjust the inference dimensions and MediaPipe `model_complexity` in
+`config.py`.
 
-Run `python main.py --calibrate-pinch` to sample relaxed and pinched poses twice.
-The saved left/right press and release thresholds are loaded from
-`calibration.json` automatically.
+For live troubleshooting:
 
-Saigai uses time-based debounced hand poses (`pose_stable_ms` and
-`pose_exit_ms`): POINT moves and clicks, SCROLL scrolls, THREE enables
-three-finger drag, FOUR/OPEN/FIST are detected, and a held FIST toggles pause.
-The POINT pose is held through an index pinch and its configured grace period.
-Cursor movement is limited by `pointer_poses` (default `POINT` and `PINCH`);
-`OPEN` remains available for a future gesture.
-FIST is detected from all four fingertip-to-palm ratios (`fist_tip_palm_ratio`,
-default 0.8), suppresses/cancels pinches, and toggles pause after
-`clutch_hold_ms`. Each fist hold toggles at most once; another toggle requires
-a non-fist pose held for `clutch_rearm_ms` (default 300 ms). While paused, a
-high-contrast banner stays visible, and a sustained fist shows the RESUMING
-progress bar. The debug overlay shows the clutch state and the four fist ratios.
-Pinch presses are ignored for `fist_guard_ms` after leaving a fist.
+```bash
+python main.py --live --log-events
+python main.py --selftest-move --log-events
+python main.py --selftest-scroll --log-events
+```
+
+`--selftest-move` sweeps the real cursor; `--selftest-scroll` sends scroll
+events. Both require Accessibility permission. `--log-events` prints posted
+event types and coordinates, followed by a per-second rate and last-position
+summary.
